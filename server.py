@@ -110,6 +110,20 @@ def get_pod_diagnostics(namespace: str, pod_name: str, tail_lines: int = 100) ->
                 name=pod_name, namespace=namespace, container=spec.name,
                 tail_lines=tail_lines, timestamps=True, _request_timeout=10,
             )
+            # Strip the leading nanosecond-precision timestamp from each log line.
+            # Each line starts with an RFC3339Nano timestamp followed by a space, e.g.:
+            #   2026-10-12T07:18:34.590145062-04:00 <actual log>
+            # We keep only the actual log content to reduce token usage.
+            cleaned_lines = []
+            for line in logs.splitlines():
+                # Timestamps are 25-40 chars and always contain 'T' and either 'Z' or '+'/'-'
+                # Split on first space; if the first token looks like a timestamp, drop it
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and "T" in parts[0] and len(parts[0]) >= 20:
+                    cleaned_lines.append(parts[1])
+                else:
+                    cleaned_lines.append(line)
+            logs = "\n".join(cleaned_lines)
         except ApiException as exc:
             logs = f"Log retrieval failed: HTTP {exc.status}"
         containers.append({
@@ -121,7 +135,7 @@ def get_pod_diagnostics(namespace: str, pod_name: str, tail_lines: int = 100) ->
     event_result = core_api.list_namespaced_event(
         namespace=namespace,
         field_selector=f"involvedObject.name={pod_name}",
-        limit=100,
+        limit=20,
     )
     events = [{
         "type": event.type,
@@ -396,11 +410,12 @@ def get_pod_resource_limits_summary(namespace: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def list_pods(namespace: str, phase: str = "") -> dict[str, Any]:
+def list_pods(namespace: str, phase: str = "", verbose: bool = False) -> dict[str, Any]:
     """
     List all pods in a namespace with their phase, ready status, restart count,
     node, and container images. Optionally filter by phase (Running, Pending,
     Failed, Succeeded, Unknown). Leave phase empty to list all pods.
+    Set verbose=true to include pod_ip and creation_timestamp.
     """
     validate_name(namespace, "namespace")
     valid_phases = {"Running", "Pending", "Failed", "Succeeded", "Unknown", ""}
@@ -423,17 +438,19 @@ def list_pods(namespace: str, phase: str = "") -> dict[str, Any]:
             for cs in statuses
             if cs.state and cs.state.waiting and cs.state.waiting.reason
         ]
-        result.append({
+        entry: dict[str, Any] = {
             "name": pod.metadata.name,
             "phase": pod.status.phase or "Unknown",
             "ready": f"{ready_count}/{total_count}",
             "restarts": restarts,
             "node": pod.spec.node_name,
-            "pod_ip": pod.status.pod_ip,
             "images": [c.image for c in pod.spec.containers],
             "waiting_reasons": waiting_reasons,
-            "creation_timestamp": str(pod.metadata.creation_timestamp or ""),
-        })
+        }
+        if verbose:
+            entry["pod_ip"] = pod.status.pod_ip
+            entry["creation_timestamp"] = str(pod.metadata.creation_timestamp or "")
+        result.append(entry)
     return {
         "namespace": namespace,
         "phase_filter": phase or "all",
@@ -492,8 +509,8 @@ def cluster_health_summary() -> dict[str, Any]:
                     "restarts": cs.restart_count,
                 })
 
-    # Namespaces
-    namespaces = [ns.metadata.name for ns in core_api.list_namespace().items]
+    # Namespaces — names only, no labels needed in a summary
+    namespaces = sorted(ns.metadata.name for ns in core_api.list_namespace().items)
 
     # Cluster-wide warning events (sample, newest 20)
     try:
@@ -539,6 +556,14 @@ def diagnose_node(node_name: str) -> dict[str, Any]:
         "message": c.message,
         "last_transition": str(c.last_transition_time or ""),
     } for c in conditions]
+
+    # Only surface conditions that are actually problematic — removes duplicate
+    # full-list / filtered-list pattern that doubled token usage.
+    problem_conditions = [
+        c for c in condition_details
+        if (c["type"] == "Ready" and c["status"] != "True")
+        or (c["type"] != "Ready" and c["status"] == "True")
+    ]
 
     capacity = node.status.capacity or {}
     allocatable = node.status.allocatable or {}
@@ -589,10 +614,9 @@ def diagnose_node(node_name: str) -> dict[str, Any]:
         "container_runtime": node.status.node_info.container_runtime_version if node.status.node_info else None,
         "capacity": {k: capacity.get(k) for k in ("cpu", "memory", "pods", "ephemeral-storage")},
         "allocatable": {k: allocatable.get(k) for k in ("cpu", "memory", "pods", "ephemeral-storage")},
-        "conditions": condition_details,
-        "problem_conditions": [c for c in condition_details if
-                               (c["type"] == "Ready" and c["status"] != "True") or
-                               (c["type"] != "Ready" and c["status"] == "True")],
+        # Only emit full conditions when there are problems; otherwise just the problem summary.
+        "conditions": condition_details if problem_conditions else [],
+        "problem_conditions": problem_conditions,
         "addresses": [{"type": a.type, "address": a.address} for a in (node.status.addresses or [])],
         "pod_count_by_phase": pod_phases,
         "non_running_pods": non_running,
@@ -856,11 +880,12 @@ def list_namespaces() -> dict[str, Any]:
     result = []
     for ns in namespaces.items:
         labels = ns.metadata.labels or {}
+        # Strip internal kubernetes.io metadata labels — they're noise for diagnosis
+        useful_labels = {k: v for k, v in labels.items() if not k.startswith("kubernetes.io/")}
         result.append({
             "name": ns.metadata.name,
             "status": ns.status.phase,
-            "labels": labels,
-            "creation_timestamp": str(ns.metadata.creation_timestamp or ""),
+            "labels": useful_labels,
         })
     result.sort(key=lambda x: x["name"])
     return {"namespace_count": len(result), "namespaces": result}
@@ -973,4 +998,12 @@ def get_pending_pods(namespace: str = "") -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
+    if transport == "sse":
+        host = os.getenv("MCP_HOST", "0.0.0.0")
+        port = int(os.getenv("MCP_PORT", "8080"))
+        logger.info("Starting MCP server in SSE mode on %s:%s", host, port)
+        mcp.run(transport="sse", host=host, port=port)
+    else:
+        logger.info("Starting MCP server in stdio mode")
+        mcp.run(transport="stdio")

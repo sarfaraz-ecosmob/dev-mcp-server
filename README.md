@@ -2,7 +2,18 @@
 
 A read-only MCP (Model Context Protocol) server that connects AI assistants to your Kubernetes cluster. Ask your AI to diagnose pods, inspect deployments, find crash-looping containers, check node health, audit PVCs, and query Prometheus — all without leaving your chat interface.
 
-Works with any MCP-compatible client: Claude Code, Cursor, Windsurf, Continue, and any tool that supports the MCP stdio transport.
+Works with any MCP-compatible client: Claude Code, Cursor, Windsurf, Continue, and any tool that supports the MCP stdio or SSE transport.
+
+---
+
+## Deployment Options
+
+The server supports two transport modes:
+
+| Mode | Use Case | Where to Run |
+|------|----------|--------------|
+| **stdio** (default) | Local development, single user | Same machine as the AI client |
+| **SSE / HTTP** | Shared/remote server, team use | Any Linux server with `kubectl` access |
 
 ---
 
@@ -78,6 +89,9 @@ All should return `yes`. For production clusters, use a dedicated namespace-scop
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` (local) or `sse` (remote/HTTP). |
+| `MCP_HOST` | `0.0.0.0` | Host to bind when `MCP_TRANSPORT=sse`. |
+| `MCP_PORT` | `8080` | Port to listen on when `MCP_TRANSPORT=sse`. |
 | `PROMETHEUS_URL` | _(empty)_ | Prometheus base URL, e.g. `http://127.0.0.1:9090`. Leave unset to disable Prometheus tools. |
 | `PROMETHEUS_TIMEOUT` | `10` | Request timeout in seconds for Prometheus queries. |
 | `LOG_LEVEL` | `INFO` | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`. Logs go to stderr. |
@@ -86,7 +100,11 @@ The server does **not** auto-load `.env` files. Pass variables through your shel
 
 ---
 
-## Run the Server Manually (for testing)
+## Option 1 — Local Machine (stdio transport)
+
+Run the MCP server on the same machine as your AI client. The client spawns the Python process directly over stdin/stdout. This is the simplest setup and requires no network configuration.
+
+### Run the Server Manually (for testing)
 
 ```bash
 # Linux / macOS
@@ -115,9 +133,7 @@ Use the built-in MCP inspector for interactive testing:
 
 This opens a browser UI where you can call tools and inspect responses without writing JSON.
 
----
-
-## Connect to an AI Client
+### Connect to an AI Client (stdio)
 
 The server uses **stdio transport** — the client launches the Python process and communicates over its stdin/stdout. You configure this with an absolute path to the Python binary inside `.venv` and the absolute path to `server.py`.
 
@@ -127,9 +143,7 @@ Find your absolute path:
 pwd   # prints something like /home/sarfaraz/devops-mcp-server
 ```
 
----
-
-### Claude Code
+#### Claude Code
 
 1. Copy the example config to your project root:
    ```bash
@@ -165,9 +179,7 @@ pwd   # prints something like /home/sarfaraz/devops-mcp-server
 > "command": "C:\\Users\\youruser\\devops-mcp-server\\.venv\\Scripts\\python.exe"
 > ```
 
----
-
-### Cursor
+#### Cursor
 
 1. Open **Cursor Settings** → **MCP** (or edit `~/.cursor/mcp.json`).
 
@@ -190,9 +202,7 @@ pwd   # prints something like /home/sarfaraz/devops-mcp-server
 
 4. Use the Agent or Composer panel and ask: *"Show me unhealthy pods across all namespaces"*.
 
----
-
-### Windsurf
+#### Windsurf
 
 1. Edit `~/.codeium/windsurf/mcp_config.json` (create it if it does not exist):
    ```json
@@ -211,9 +221,7 @@ pwd   # prints something like /home/sarfaraz/devops-mcp-server
 
 2. Restart Windsurf. The Cascade panel will show available MCP tools.
 
----
-
-### Continue (VS Code / JetBrains extension)
+#### Continue (VS Code / JetBrains extension)
 
 1. Open `~/.continue/config.json` and add to the `mcpServers` array:
    ```json
@@ -233,9 +241,7 @@ pwd   # prints something like /home/sarfaraz/devops-mcp-server
 
 2. Reload the Continue extension. Tools will be available in the chat panel.
 
----
-
-### Any other MCP-compatible client
+#### Any other MCP stdio client
 
 All MCP stdio clients follow the same pattern. The required fields are:
 
@@ -244,6 +250,207 @@ All MCP stdio clients follow the same pattern. The required fields are:
 | `command` | Absolute path to `.venv/bin/python` (or `.venv\Scripts\python.exe` on Windows) |
 | `args` | `["/absolute/path/to/server.py"]` |
 | `env` | Optional: `LOG_LEVEL`, `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT` |
+
+---
+
+## Option 2 — Remote / Dedicated Server (SSE/HTTP transport)
+
+Run the MCP server on a dedicated Linux server that has `kubectl` access to your cluster. Any number of AI clients on any machine can then connect to it over HTTP. This is the recommended setup for teams or when you want a single always-on MCP endpoint.
+
+### Architecture
+
+```
+  Your laptop / workstation
+  ┌──────────────────────────────┐
+  │  AI Client (Cursor / Claude) │
+  │  connects via HTTP SSE       │
+  └────────────┬─────────────────┘
+               │  http://mcp-server:8080/sse
+               ▼
+  Dedicated server (e.g. jump host / bastion)
+  ┌──────────────────────────────────────────┐
+  │  devops-mcp-server  (SSE mode)           │
+  │  kubectl configured → Kubernetes cluster │
+  └──────────────────────────────────────────┘
+```
+
+### 1. Set Up the Server
+
+SSH into your dedicated server and install the MCP server:
+
+```bash
+git clone <repo-url> devops-mcp-server
+cd devops-mcp-server
+chmod +x setup.sh
+./setup.sh
+```
+
+### 2. Copy Kubeconfig to the Server
+
+The MCP server needs `kubectl` access. Copy your kubeconfig from wherever it currently works:
+
+```bash
+# From your local machine — copy kubeconfig to the remote server
+scp ~/.kube/config user@mcp-server:/home/user/.kube/config
+
+# Then on the remote server, verify access
+kubectl config current-context
+kubectl auth can-i list pods -n default
+```
+
+Alternatively, if the server is running inside the Kubernetes cluster, the in-cluster service account is used automatically (no kubeconfig needed).
+
+### 3. Start the Server in SSE Mode
+
+```bash
+# Basic start
+MCP_TRANSPORT=sse .venv/bin/python server.py
+
+# With all options
+MCP_TRANSPORT=sse \
+MCP_HOST=0.0.0.0 \
+MCP_PORT=8080 \
+PROMETHEUS_URL=http://prometheus.monitoring.svc:9090 \
+LOG_LEVEL=INFO \
+  .venv/bin/python server.py
+```
+
+The server will log: `Starting MCP server in SSE mode on 0.0.0.0:8080`
+
+### 4. Run as a systemd Service (recommended for production)
+
+Create a service file so the server starts automatically and restarts on failure:
+
+```bash
+sudo tee /etc/systemd/system/devops-mcp.service > /dev/null <<EOF
+[Unit]
+Description=DevOps MCP Server
+After=network.target
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/home/youruser/devops-mcp-server
+ExecStart=/home/youruser/devops-mcp-server/.venv/bin/python server.py
+Restart=on-failure
+RestartSec=5
+
+Environment=MCP_TRANSPORT=sse
+Environment=MCP_HOST=0.0.0.0
+Environment=MCP_PORT=8080
+Environment=LOG_LEVEL=INFO
+Environment=PROMETHEUS_URL=http://prometheus.monitoring.svc:9090
+Environment=KUBECONFIG=/home/youruser/.kube/config
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable devops-mcp
+sudo systemctl start devops-mcp
+sudo systemctl status devops-mcp
+```
+
+Check logs:
+```bash
+journalctl -u devops-mcp -f
+```
+
+### 5. (Optional) Put Behind nginx with TLS
+
+For secure remote access, proxy the server behind nginx with HTTPS:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name mcp.yourcompany.com;
+
+    ssl_certificate     /etc/letsencrypt/live/mcp.yourcompany.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/mcp.yourcompany.com/privkey.pem;
+
+    location / {
+        proxy_pass         http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+
+        # Required for SSE (Server-Sent Events) streaming
+        proxy_set_header   Connection "";
+        proxy_buffering    off;
+        proxy_cache        off;
+        proxy_read_timeout 3600s;
+
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+    }
+}
+```
+
+### 6. Connect AI Clients to the Remote Server
+
+Once the server is running, point your AI clients at the SSE endpoint. Replace `http://mcp-server:8080` with your server's actual IP/hostname (or HTTPS URL if behind nginx).
+
+#### Claude Code
+
+Edit `.mcp.json`:
+```json
+{
+  "mcpServers": {
+    "self-healing-devops": {
+      "type": "sse",
+      "url": "http://mcp-server:8080/sse"
+    }
+  }
+}
+```
+
+#### Cursor
+
+Edit `~/.cursor/mcp.json`:
+```json
+{
+  "mcpServers": {
+    "self-healing-devops": {
+      "type": "sse",
+      "url": "http://mcp-server:8080/sse"
+    }
+  }
+}
+```
+
+#### Windsurf
+
+Edit `~/.codeium/windsurf/mcp_config.json`:
+```json
+{
+  "mcpServers": {
+    "self-healing-devops": {
+      "type": "sse",
+      "url": "http://mcp-server:8080/sse"
+    }
+  }
+}
+```
+
+#### Continue
+
+Edit `~/.continue/config.json`:
+```json
+{
+  "mcpServers": [
+    {
+      "name": "self-healing-devops",
+      "url": "http://mcp-server:8080/sse"
+    }
+  ]
+}
+```
+
+#### Any other MCP SSE client
+
+| Field | Value |
+|-------|-------|
+| `type` | `sse` |
+| `url` | `http://<server-ip>:<port>/sse` (or `https://` if behind TLS proxy) |
 
 ---
 
@@ -315,6 +522,7 @@ Query Prometheus: rate(http_requests_total[5m])
 ## Security Notes
 
 - All tools are **read-only**. The server has no restart, rollback, exec, or remediation capability.
+- **SSE mode exposes Kubernetes access over the network.** Restrict the port with a firewall to trusted IPs, or put it behind an authenticating reverse proxy (nginx + TLS + basic auth / OAuth).
 - Pod logs may contain passwords, tokens, or personal data. Add log redaction before sending production logs to an AI model.
 - Restrict Kubernetes RBAC to the required namespaces and resources. Do not use `cluster-admin`.
 - Protect Prometheus with TLS, authentication, and network controls in production.
@@ -332,6 +540,8 @@ Query Prometheus: rate(http_requests_total[5m])
 | `Forbidden` (403) | Missing RBAC permissions | Adjust the namespace-scoped Role and RoleBinding to include the required read operations |
 | `PROMETHEUS_URL is not configured` | Environment variable not set | Set `PROMETHEUS_URL` in your shell or MCP client `env` block |
 | Prometheus connection error | URL unreachable from MCP process | Verify URL is reachable from the machine running the MCP server; check TLS/auth settings |
-| MCP client shows server disconnected | Wrong path in config | Check that both the Python binary path and `server.py` path are correct absolute paths; run `server.py` manually to confirm it starts |
+| MCP client shows server disconnected (stdio) | Wrong path in config | Check that both the Python binary path and `server.py` path are correct absolute paths; run `server.py` manually to confirm it starts |
+| MCP client cannot connect (SSE) | Wrong URL or port not open | Verify `MCP_TRANSPORT=sse` is set, check the port with `curl http://mcp-server:8080/sse`, check firewall rules |
+| SSE connection drops after idle | Reverse proxy timeout | Set `proxy_read_timeout 3600s` in nginx; SSE requires a long-lived connection |
 | `ModuleNotFoundError` | Dependencies not installed | Run `./setup.sh` again or `.venv/bin/pip install -r requirements.txt` |
 | Tools not appearing in client | Server not approved | In Claude Code run `/mcp`; in Cursor check MCP settings; restart the client after config changes |
