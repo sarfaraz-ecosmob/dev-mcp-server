@@ -1,0 +1,337 @@
+# Self-Healing DevOps MCP Server
+
+A read-only MCP (Model Context Protocol) server that connects AI assistants to your Kubernetes cluster. Ask your AI to diagnose pods, inspect deployments, find crash-looping containers, check node health, audit PVCs, and query Prometheus — all without leaving your chat interface.
+
+Works with any MCP-compatible client: Claude Code, Cursor, Windsurf, Continue, and any tool that supports the MCP stdio transport.
+
+---
+
+## Requirements
+
+- Python 3.10 or newer
+- `kubectl` configured with access to your cluster (kubeconfig or in-cluster service account)
+- An MCP-compatible AI client (Claude Code, Cursor, Windsurf, Continue, etc.)
+- Optional: a reachable Prometheus endpoint for metric queries
+
+---
+
+## Installation
+
+### Linux / macOS
+
+```bash
+git clone <repo-url> devops-mcp-server
+cd devops-mcp-server
+chmod +x setup.sh
+./setup.sh
+```
+
+`setup.sh` creates a `.venv` virtual environment and installs all dependencies.
+
+**Debian / Ubuntu** — if `python3 -m venv` fails:
+```bash
+sudo apt-get install python3-venv
+./setup.sh
+```
+
+**RHEL / Rocky / AlmaLinux** — if venv is missing:
+```bash
+sudo dnf install python3.10-venv   # adjust version as needed
+./setup.sh
+```
+
+**macOS with Homebrew**:
+```bash
+brew install python@3.11
+PYTHON_BIN=python3.11 ./setup.sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+```
+
+---
+
+## Verify Kubernetes Access
+
+Before connecting an AI client, confirm that the identity running the MCP server can reach your cluster:
+
+```bash
+kubectl config current-context
+kubectl auth can-i list pods -n default
+kubectl auth can-i get pods/log -n default
+kubectl auth can-i list events -n default
+kubectl auth can-i get deployments -n default
+kubectl auth can-i list replicasets -n default
+kubectl auth can-i list nodes
+kubectl auth can-i list namespaces
+```
+
+All should return `yes`. For production clusters, use a dedicated namespace-scoped service account and RoleBinding — do not use `cluster-admin`.
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PROMETHEUS_URL` | _(empty)_ | Prometheus base URL, e.g. `http://127.0.0.1:9090`. Leave unset to disable Prometheus tools. |
+| `PROMETHEUS_TIMEOUT` | `10` | Request timeout in seconds for Prometheus queries. |
+| `LOG_LEVEL` | `INFO` | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`. Logs go to stderr. |
+
+The server does **not** auto-load `.env` files. Pass variables through your shell or MCP client config (see examples below).
+
+---
+
+## Run the Server Manually (for testing)
+
+```bash
+# Linux / macOS
+.venv/bin/python server.py
+
+# Windows
+.venv\Scripts\python server.py
+```
+
+The server speaks MCP over stdio. You will not see a prompt — it waits for JSON-RPC messages from a client. Use `Ctrl+C` to stop it.
+
+To test it directly from the terminal:
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  | .venv/bin/python server.py 2>/dev/null
+```
+
+Use the built-in MCP inspector for interactive testing:
+
+```bash
+.venv/bin/mcp dev server.py
+```
+
+This opens a browser UI where you can call tools and inspect responses without writing JSON.
+
+---
+
+## Connect to an AI Client
+
+The server uses **stdio transport** — the client launches the Python process and communicates over its stdin/stdout. You configure this with an absolute path to the Python binary inside `.venv` and the absolute path to `server.py`.
+
+Find your absolute path:
+
+```bash
+pwd   # prints something like /home/sarfaraz/devops-mcp-server
+```
+
+---
+
+### Claude Code
+
+1. Copy the example config to your project root:
+   ```bash
+   cp .mcp.json.example .mcp.json
+   ```
+
+2. Edit `.mcp.json` and replace the placeholder paths:
+   ```json
+   {
+     "mcpServers": {
+       "self-healing-devops": {
+         "type": "stdio",
+         "command": "/home/youruser/devops-mcp-server/.venv/bin/python",
+         "args": ["/home/youruser/devops-mcp-server/server.py"],
+         "env": {
+           "LOG_LEVEL": "INFO",
+           "PROMETHEUS_URL": "http://127.0.0.1:9090",
+           "PROMETHEUS_TIMEOUT": "10"
+         }
+       }
+     }
+   }
+   ```
+
+3. From the project directory, run `claude`.
+
+4. Inside Claude Code, run `/mcp` to verify the connection and approve the server if prompted.
+
+5. Ask Claude: *"List all pods in the default namespace"* or *"Is my cluster healthy?"*
+
+> **Windows path example:**
+> ```json
+> "command": "C:\\Users\\youruser\\devops-mcp-server\\.venv\\Scripts\\python.exe"
+> ```
+
+---
+
+### Cursor
+
+1. Open **Cursor Settings** → **MCP** (or edit `~/.cursor/mcp.json`).
+
+2. Add the server under `mcpServers`:
+   ```json
+   {
+     "mcpServers": {
+       "self-healing-devops": {
+         "command": "/home/youruser/devops-mcp-server/.venv/bin/python",
+         "args": ["/home/youruser/devops-mcp-server/server.py"],
+         "env": {
+           "LOG_LEVEL": "INFO"
+         }
+       }
+     }
+   }
+   ```
+
+3. Restart Cursor. The MCP indicator in the status bar should show the server as connected.
+
+4. Use the Agent or Composer panel and ask: *"Show me unhealthy pods across all namespaces"*.
+
+---
+
+### Windsurf
+
+1. Edit `~/.codeium/windsurf/mcp_config.json` (create it if it does not exist):
+   ```json
+   {
+     "mcpServers": {
+       "self-healing-devops": {
+         "command": "/home/youruser/devops-mcp-server/.venv/bin/python",
+         "args": ["/home/youruser/devops-mcp-server/server.py"],
+         "env": {
+           "LOG_LEVEL": "INFO"
+         }
+       }
+     }
+   }
+   ```
+
+2. Restart Windsurf. The Cascade panel will show available MCP tools.
+
+---
+
+### Continue (VS Code / JetBrains extension)
+
+1. Open `~/.continue/config.json` and add to the `mcpServers` array:
+   ```json
+   {
+     "mcpServers": [
+       {
+         "name": "self-healing-devops",
+         "command": "/home/youruser/devops-mcp-server/.venv/bin/python",
+         "args": ["/home/youruser/devops-mcp-server/server.py"],
+         "env": {
+           "LOG_LEVEL": "INFO"
+         }
+       }
+     ]
+   }
+   ```
+
+2. Reload the Continue extension. Tools will be available in the chat panel.
+
+---
+
+### Any other MCP-compatible client
+
+All MCP stdio clients follow the same pattern. The required fields are:
+
+| Field | Value |
+|-------|-------|
+| `command` | Absolute path to `.venv/bin/python` (or `.venv\Scripts\python.exe` on Windows) |
+| `args` | `["/absolute/path/to/server.py"]` |
+| `env` | Optional: `LOG_LEVEL`, `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT` |
+
+---
+
+## Available Tools
+
+### Discovery
+
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `list_namespaces` | — | List all namespaces in the cluster. Start here on an unknown cluster. |
+| `list_nodes` | `verbose=false` | List all nodes with roles, readiness, taints, and k8s version. Set `verbose=true` for capacity and addresses. |
+| `list_pods` | `namespace`, `phase=""` | List all pods in a namespace. Filter by phase: `Running`, `Pending`, `Failed`, `Succeeded`, `Unknown`. |
+| `list_services` | `namespace` | List services with type, ports, cluster IP, and selectors. |
+| `list_config_maps` | `namespace` | List ConfigMaps with key names (values omitted for security). |
+
+### Diagnostics
+
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `cluster_health_summary` | — | Top-level cluster snapshot: node readiness, pod phases, crash-looping containers, warning events. |
+| `diagnose_namespace` | `namespace` | Full health check of a namespace: pods, deployments, statefulsets, daemonsets, PVCs, warning events. |
+| `diagnose_node` | `node_name` | Deep node diagnostic: conditions, pressure, capacity vs allocatable, pods on node, node events. |
+| `list_unhealthy_pods` | `namespace` | Pods that are not Running or have unready containers. |
+| `get_pod_diagnostics` | `namespace`, `pod_name`, `tail_lines=100` | Pod status, container states, recent events, and logs (up to 200 lines). |
+| `get_crashlooping_pods` | `namespace=""` | All crash-looping containers (restarts ≥ 5 or CrashLoopBackOff). Leave namespace empty for cluster-wide scan. |
+| `get_pending_pods` | `namespace=""` | All Pending pods with scheduling failure reasons. Leave namespace empty for cluster-wide scan. |
+
+### Workloads
+
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `get_deployment_status` | `namespace`, `deployment_name` | Deployment health and ReplicaSet revision history. |
+| `get_workload_status` | `namespace` | Replica health for Deployments, StatefulSets, DaemonSets, Jobs, and CronJobs. |
+
+### Resources
+
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `get_resource_usage` | `namespace` | CPU and memory requests/limits for every running pod. |
+| `get_pod_resource_limits_summary` | `namespace` | Pods missing CPU or memory requests/limits — catches misconfigured workloads. |
+| `get_pvc_status` | `namespace` | PersistentVolumeClaims with phase, storage class, capacity, and access modes. Flags non-Bound PVCs. |
+
+### Observability
+
+| Tool | Arguments | Description |
+|------|-----------|-------------|
+| `list_recent_events` | `namespace`, `warning_only=false`, `limit=50` | Recent cluster events. Set `warning_only=true` to focus on problems. |
+| `query_prometheus` | `promql` | Run a read-only Prometheus instant query. Requires `PROMETHEUS_URL`. |
+
+---
+
+## Example Prompts for AI Clients
+
+```
+Is the cluster healthy?
+List all namespaces and their status.
+Show me all pods in the qtivity namespace.
+Find any crash-looping containers across the cluster.
+Why is pod <name> in the <namespace> namespace failing?
+Show me the deployment history for <deployment> in <namespace>.
+Are there any pending pods and why are they stuck?
+Which pods are missing resource limits in the monitoring namespace?
+Show me node ofs-qtt-webb01 diagnostics.
+Query Prometheus: rate(http_requests_total[5m])
+```
+
+---
+
+## Security Notes
+
+- All tools are **read-only**. The server has no restart, rollback, exec, or remediation capability.
+- Pod logs may contain passwords, tokens, or personal data. Add log redaction before sending production logs to an AI model.
+- Restrict Kubernetes RBAC to the required namespaces and resources. Do not use `cluster-admin`.
+- Protect Prometheus with TLS, authentication, and network controls in production.
+- Do not store credentials in source control. Use a secrets manager or environment injection.
+- Review all AI-generated diagnoses before acting. Add explicit approval gates before implementing any write actions.
+- Pin dependency versions for production (`requirements.txt`) rather than allowing unreviewed upgrades.
+
+---
+
+## Troubleshooting
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `ConfigException` | No kubeconfig or in-cluster config found | Run `kubectl config current-context` and ensure kubeconfig is present, or run inside a pod with a valid service account |
+| `Forbidden` (403) | Missing RBAC permissions | Adjust the namespace-scoped Role and RoleBinding to include the required read operations |
+| `PROMETHEUS_URL is not configured` | Environment variable not set | Set `PROMETHEUS_URL` in your shell or MCP client `env` block |
+| Prometheus connection error | URL unreachable from MCP process | Verify URL is reachable from the machine running the MCP server; check TLS/auth settings |
+| MCP client shows server disconnected | Wrong path in config | Check that both the Python binary path and `server.py` path are correct absolute paths; run `server.py` manually to confirm it starts |
+| `ModuleNotFoundError` | Dependencies not installed | Run `./setup.sh` again or `.venv/bin/pip install -r requirements.txt` |
+| Tools not appearing in client | Server not approved | In Claude Code run `/mcp`; in Cursor check MCP settings; restart the client after config changes |

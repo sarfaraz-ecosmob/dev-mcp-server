@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "self-healing-devops": {
+      "type": "stdio",
+      "command": "/ABSOLUTE/PATH/TO/devops-mcp-server/.venv/bin/python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/devops-mcp-server/server.py"
+      ],
+      "env": {
+        "LOG_LEVEL": "INFO",
+        "PROMETHEUS_URL": "http://127.0.0.1:9090",
+        "PROMETHEUS_TIMEOUT": "10"
+      }
+    }
+  }
+}

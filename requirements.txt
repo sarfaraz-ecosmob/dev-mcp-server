@@ -1,0 +1,59 @@
+# Core MCP framework
+mcp[cli]==1.30.0
+
+# Kubernetes client
+kubernetes==37.0.1
+
+# HTTP client (used by query_prometheus and kubernetes client)
+requests==2.34.2
+
+# MCP server runtime dependencies
+anyio==4.15.1
+httpx==0.28.1
+httpx-sse==0.4.3
+starlette==1.7.0
+uvicorn==0.54.0
+sse-starlette==3.5.0
+python-multipart==0.0.32
+
+# Pydantic (used by MCP and kubernetes)
+pydantic==2.14.1
+pydantic-settings==2.15.0
+pydantic_core==2.50.1
+
+# CLI and terminal output (mcp[cli] dependency)
+typer==0.27.3
+rich==15.0.0
+click==8.5.0
+shellingham==1.5.4
+
+# Async HTTP (kubernetes watch/websocket)
+aiohttp==3.14.5
+aiohttp-retry==2.9.1
+websocket-client==1.9.2
+
+# Kubernetes auth
+oauthlib==4.0.0
+requests-oauthlib==2.0.0
+PyJWT==2.15.1
+cryptography==50.0.2
+
+# Serialization / schema
+PyYAML==6.0.3
+python-dateutil==2.9.0.post0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+referencing==0.37.0
+
+# Utilities
+certifi==2026.7.22
+urllib3==2.8.0
+idna==3.20
+charset-normalizer==3.5.2
+python-dotenv==1.2.0
+six==1.17.0
+typing_extensions==4.16.0
+annotated-types==0.8.0
+
+# uv (fast package installer, used by mcp dev tooling)
+uv==0.13.0
