@@ -1,5 +1,5 @@
 [Unit]
-Description=DevOps MCP Server
+Description=Kubernetes MCP Server
 Documentation=https://github.com/your-org/devops-mcp-server
 After=network.target
 
@@ -7,18 +7,18 @@ After=network.target
 Type=simple
 User=sarfaraz
 Group=sarfaraz
-WorkingDirectory=/home/sarfaraz/Documents/Training/devops-mcp-server
-ExecStart=/home/sarfaraz/Documents/Training/devops-mcp-server/venv/bin/python /home/sarfaraz/Documents/Training/devops-mcp-server/server.py
+WorkingDirectory=/home/sarfaraz/Documents/Training/kubernetes-mcp-server
+ExecStart=/home/sarfaraz/Documents/Training/kubernetes-mcp-server/venv/bin/python /home/sarfaraz/Documents/Training/kubernetes-mcp-server/server.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=devops-mcp
+SyslogIdentifier=kubernetes-mcp-server
 
 # Transport: set to "sse" for remote/HTTP access, "stdio" for local use
 Environment=MCP_TRANSPORT=sse
 Environment=MCP_HOST=0.0.0.0
-Environment=MCP_PORT=8080
+Environment=MCP_PORT=9998
 Environment=LOG_LEVEL=INFO
 
 # Uncomment and set your Prometheus URL if needed:
