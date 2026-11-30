@@ -1,0 +1,32 @@
+[Unit]
+Description=DevOps MCP Server
+Documentation=https://github.com/your-org/devops-mcp-server
+After=network.target
+
+[Service]
+Type=simple
+User=sarfaraz
+Group=sarfaraz
+WorkingDirectory=/home/sarfaraz/Documents/Training/devops-mcp-server
+ExecStart=/home/sarfaraz/Documents/Training/devops-mcp-server/venv/bin/python /home/sarfaraz/Documents/Training/devops-mcp-server/server.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=devops-mcp
+
+# Transport: set to "sse" for remote/HTTP access, "stdio" for local use
+Environment=MCP_TRANSPORT=sse
+Environment=MCP_HOST=0.0.0.0
+Environment=MCP_PORT=8080
+Environment=LOG_LEVEL=INFO
+
+# Uncomment and set your Prometheus URL if needed:
+# Environment=PROMETHEUS_URL=http://127.0.0.1:9090
+# Environment=PROMETHEUS_TIMEOUT=10
+
+# Uncomment if kubeconfig is not in the default location:
+# Environment=KUBECONFIG=/home/sarfaraz/.kube/config
+
+[Install]
+WantedBy=multi-user.target

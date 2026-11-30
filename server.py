@@ -15,7 +15,11 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("devops-mcp")
-mcp = FastMCP("self-healing-devops")
+
+# Read host/port early so FastMCP binds correctly in SSE mode.
+_host = os.getenv("MCP_HOST", "0.0.0.0")
+_port = int(os.getenv("MCP_PORT", "9998"))
+mcp = FastMCP("self-healing-devops", host=_host, port=_port)
 
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
 PROMETHEUS_TIMEOUT = int(os.getenv("PROMETHEUS_TIMEOUT", "10"))
@@ -66,6 +70,8 @@ def list_unhealthy_pods(namespace: str) -> dict[str, Any]:
                 "restart_count": restarts,
                 "waiting_reasons": reasons,
                 "node": pod.spec.node_name,
+                "pod_ip": pod.status.pod_ip,
+                "creation_timestamp": str(pod.metadata.creation_timestamp or ""),
             })
     return {"namespace": namespace, "unhealthy_count": len(unhealthy), "pods": unhealthy}
 
@@ -99,11 +105,15 @@ def get_pod_diagnostics(namespace: str, pod_name: str, tail_lines: int = 100) ->
                     current_state = {
                         "terminated_reason": status.state.terminated.reason,
                         "exit_code": status.state.terminated.exit_code,
+                        "started_at": str(status.state.terminated.started_at or ""),
+                        "finished_at": str(status.state.terminated.finished_at or ""),
                     }
             if status.last_state and status.last_state.terminated:
                 previous_state = {
                     "reason": status.last_state.terminated.reason,
                     "exit_code": status.last_state.terminated.exit_code,
+                    "started_at": str(status.last_state.terminated.started_at or ""),
+                    "finished_at": str(status.last_state.terminated.finished_at or ""),
                 }
         try:
             logs = core_api.read_namespaced_pod_log(
@@ -502,11 +512,20 @@ def cluster_health_summary() -> dict[str, Any]:
         phase_counts[phase] = phase_counts.get(phase, 0) + 1
         for cs in (pod.status.container_statuses or []):
             if cs.restart_count and cs.restart_count >= 5:
+                last_exit = None
+                if cs.last_state and cs.last_state.terminated:
+                    last_exit = {
+                        "exit_code": cs.last_state.terminated.exit_code,
+                        "reason": cs.last_state.terminated.reason,
+                        "finished_at": str(cs.last_state.terminated.finished_at or ""),
+                    }
                 crash_looping.append({
                     "namespace": pod.metadata.namespace,
                     "pod": pod.metadata.name,
                     "container": cs.name,
                     "restarts": cs.restart_count,
+                    "waiting_reason": cs.state.waiting.reason if cs.state and cs.state.waiting else None,
+                    "last_termination": last_exit,
                 })
 
     # Namespaces — names only, no labels needed in a summary
@@ -657,13 +676,24 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
                 "restarts": restarts,
                 "waiting_reasons": waiting_reasons,
                 "node": pod.spec.node_name,
+                "pod_ip": pod.status.pod_ip,
+                "creation_timestamp": str(pod.metadata.creation_timestamp or ""),
             })
         for cs in statuses:
             if (cs.restart_count or 0) >= 5:
+                last_exit = None
+                if cs.last_state and cs.last_state.terminated:
+                    last_exit = {
+                        "exit_code": cs.last_state.terminated.exit_code,
+                        "reason": cs.last_state.terminated.reason,
+                        "finished_at": str(cs.last_state.terminated.finished_at or ""),
+                    }
                 crash_looping.append({
                     "pod": pod.metadata.name,
                     "container": cs.name,
                     "restarts": cs.restart_count,
+                    "waiting_reason": cs.state.waiting.reason if cs.state and cs.state.waiting else None,
+                    "last_termination": last_exit,
                 })
 
     # Deployments
@@ -678,6 +708,11 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
                 "desired": desired,
                 "ready": ready_r,
                 "unavailable": d.status.unavailable_replicas or 0,
+                "creation_timestamp": str(d.metadata.creation_timestamp or ""),
+                "conditions": [
+                    {"type": c.type, "status": c.status, "reason": c.reason, "message": c.message}
+                    for c in (d.status.conditions or [])
+                ],
             })
 
     # StatefulSets
@@ -691,6 +726,7 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
                 "name": s.metadata.name,
                 "desired": desired,
                 "ready": ready_r,
+                "creation_timestamp": str(s.metadata.creation_timestamp or ""),
             })
 
     # DaemonSets
@@ -705,6 +741,7 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
                 "desired": desired,
                 "ready": ready_r,
                 "unavailable": ds.status.number_unavailable or 0,
+                "creation_timestamp": str(ds.metadata.creation_timestamp or ""),
             })
 
     # PVCs
@@ -773,6 +810,11 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "updated": d.status.updated_replicas or 0,
             "available": d.status.available_replicas or 0,
             "healthy": ready_r == desired and desired > 0,
+            "creation_timestamp": str(d.metadata.creation_timestamp or ""),
+            "conditions": [
+                {"type": c.type, "status": c.status, "reason": c.reason, "message": c.message}
+                for c in (d.status.conditions or [])
+            ],
         })
 
     statefulsets = []
@@ -786,6 +828,7 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "current_revision": s.status.current_revision,
             "update_revision": s.status.update_revision,
             "healthy": ready_r == desired and desired > 0,
+            "creation_timestamp": str(s.metadata.creation_timestamp or ""),
         })
 
     daemonsets = []
@@ -798,6 +841,7 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "ready": ready_r,
             "misscheduled": ds.status.number_misscheduled or 0,
             "healthy": ready_r == desired,
+            "creation_timestamp": str(ds.metadata.creation_timestamp or ""),
         })
 
     jobs = []
@@ -812,6 +856,9 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "failed": j.status.failed or 0,
             "complete": complete,
             "failed_condition": failed,
+            "start_time": str(j.status.start_time or ""),
+            "completion_time": str(j.status.completion_time or ""),
+            "creation_timestamp": str(j.metadata.creation_timestamp or ""),
         })
 
     cronjobs = []
@@ -822,7 +869,9 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "schedule": cj.spec.schedule,
             "suspended": cj.spec.suspend or False,
             "last_schedule": last_schedule,
+            "last_successful_time": str(cj.status.last_successful_time or ""),
             "active_jobs": len(cj.status.active or []),
+            "creation_timestamp": str(cj.metadata.creation_timestamp or ""),
         })
 
     return {
@@ -886,6 +935,7 @@ def list_namespaces() -> dict[str, Any]:
             "name": ns.metadata.name,
             "status": ns.status.phase,
             "labels": useful_labels,
+            "creation_timestamp": str(ns.metadata.creation_timestamp or ""),
         })
     result.sort(key=lambda x: x["name"])
     return {"namespace_count": len(result), "namespaces": result}
@@ -1001,9 +1051,9 @@ if __name__ == "__main__":
     transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
     if transport == "sse":
         host = os.getenv("MCP_HOST", "0.0.0.0")
-        port = int(os.getenv("MCP_PORT", "8080"))
+        port = int(os.getenv("MCP_PORT", "9998"))
         logger.info("Starting MCP server in SSE mode on %s:%s", host, port)
-        mcp.run(transport="sse", host=host, port=port)
+        mcp.run(transport="sse")
     else:
         logger.info("Starting MCP server in stdio mode")
         mcp.run(transport="stdio")
