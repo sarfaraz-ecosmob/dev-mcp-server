@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import agent, config, db, llm, mcp_client
+from . import agent, config, db, llm, mcp_client, watcher
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("kubepilot.webapp")
@@ -72,6 +73,7 @@ async def health(_request):
                 "error": llm_error,
             },
             "max_tool_rounds": config.MAX_TOOL_ROUNDS,
+            "watcher": watcher.get_status(),
         }
     )
 
@@ -83,6 +85,28 @@ async def tools_endpoint(_request):
     except Exception as exc:
         return JSONResponse({"error": str(exc), "tools": []}, status_code=503)
     return JSONResponse({"tools": tools, "count": len(tools)})
+
+
+async def watcher_status(_request):
+    return JSONResponse(watcher.get_status())
+
+
+async def watcher_events(request):
+    try:
+        limit = int(request.query_params.get("limit", "50"))
+    except (TypeError, ValueError):
+        limit = 50
+    return JSONResponse({"events": db.list_watcher_events(limit)})
+
+
+async def watcher_check(request):
+    result = await watcher.run_check()
+    return JSONResponse(result)
+
+
+async def watcher_conversation(_request):
+    conv = db.get_or_create_watcher_conversation()
+    return JSONResponse(conv)
 
 
 async def conversations(request):
@@ -232,6 +256,10 @@ routes = [
     Route("/", index),
     Route("/api/health", health),
     Route("/api/tools", tools_endpoint),
+    Route("/api/watcher", watcher_status),
+    Route("/api/watcher/events", watcher_events),
+    Route("/api/watcher/check", watcher_check, methods=["POST"]),
+    Route("/api/watcher/conversation", watcher_conversation),
     Route("/api/conversations", conversations, methods=["GET", "POST"]),
     Route("/api/conversations/{conv_id}", conversation_detail, methods=["GET", "PATCH", "DELETE"]),
     Route("/api/chat", chat, methods=["POST"]),
@@ -241,10 +269,25 @@ routes = [
 @asynccontextmanager
 async def lifespan(_app: Starlette):
     db.init_db()
+    watcher.start()
+    watcher_task = None
+    if config.WATCHER_ENABLED:
+        watcher_task = asyncio.create_task(watcher.loop())
+        logger.info(
+            "Background watcher enabled — every %ds", config.WATCHER_INTERVAL_SECONDS
+        )
     logger.info(
         "KubePilot webapp ready — MCP %s, provider %s, model %s", config.MCP_SSE_URL, config.LLM_PROVIDER, llm.active_model()
     )
-    yield
+    try:
+        yield
+    finally:
+        if watcher_task is not None:
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = Starlette(routes=routes, debug=False, lifespan=lifespan)

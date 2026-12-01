@@ -63,3 +63,24 @@ HISTORY_MESSAGE_CHARS = int(os.getenv("HISTORY_MESSAGE_CHARS", "800"))
 # Chat history storage
 DATA_DIR = Path(os.getenv("WEBAPP_DATA_DIR", str(BASE_DIR / "data")))
 DB_PATH = DATA_DIR / "history.db"
+
+# Lightweight background watcher
+WATCHER_ENABLED = os.getenv("WATCHER_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+WATCHER_INTERVAL_SECONDS = int(os.getenv("WATCHER_INTERVAL_SECONDS", "45"))
+WATCHER_TIMEOUT = float(os.getenv("WATCHER_TIMEOUT", "20"))
+
+# Google Chat alerting for newly detected unhealthy pods
+GOOGLE_CHAT_WEBHOOK_URL = os.getenv(
+    "GOOGLE_CHAT_WEBHOOK_URL",
+    os.getenv("GOOGLE_CHAT_SPACE_URL", ""),
+).strip()
+GOOGLE_CHAT_TIMEOUT = float(os.getenv("GOOGLE_CHAT_TIMEOUT", "15"))
+WATCHER_REASONS = {
+    r.strip()
+    for r in os.getenv(
+        "WATCHER_REASONS",
+        "CrashLoopBackOff,ImagePullBackOff,OOMKilled,ErrImagePull,"
+        "CreateContainerError,CreateContainerConfigError,RunContainerError",
+    ).split(",")
+    if r.strip()
+}

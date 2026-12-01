@@ -15,6 +15,8 @@ const dom = {
   title: qs('#chat-title'),
   sub: qs('#chat-sub'),
   newChat: qs('#new-chat'),
+  alertsBtn: qs('#alerts-btn'),
+  alertBadge: qs('#alert-badge'),
   toolsBtn: qs('#tools-btn'),
   toolBadge: qs('#tool-badge'),
   drawer: qs('#tools-drawer'),
@@ -745,6 +747,7 @@ qsa('.suggestion').forEach((button) => {
 
 dom.newChat.addEventListener('click', newChat);
 dom.toolsBtn.addEventListener('click', openTools);
+dom.alertsBtn.addEventListener('click', openAlerts);
 dom.drawerClose.addEventListener('click', closeTools);
 dom.drawerScrim.addEventListener('click', closeTools);
 dom.menuBtn.addEventListener('click', openSidebar);
@@ -777,6 +780,79 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+/* -------------------------------------------------------------- watcher alerts */
+
+const LAST_ALERT_KEY = 'kubepilot_last_alert_id';
+
+function lastAlertId() {
+  const raw = localStorage.getItem(LAST_ALERT_KEY);
+  const n = raw ? Number(raw) : 0;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function setLastAlertId(id) {
+  localStorage.setItem(LAST_ALERT_KEY, String(id));
+}
+
+async function pollWatcherAlerts() {
+  try {
+    const response = await fetch('/api/watcher/events?limit=50');
+    if (!response.ok) return;
+    const data = await response.json();
+    const events = data.events || [];
+    if (!events.length) {
+      dom.alertBadge.textContent = '0';
+      return;
+    }
+    const newest = events[0].id;
+    const previous = lastAlertId();
+    const fresh = events.filter((e) => e.id > previous);
+    if (fresh.length && previous !== 0) {
+      fresh.slice().reverse().forEach((e) => {
+        toast(`New unhealthy pod: ${e.namespace}/${e.pod} (${e.reason})`, 'err');
+      });
+      refreshConversations();
+    }
+    if (previous === 0) {
+      // First load: don't toast, just seed the cursors.
+      setLastAlertId(newest);
+      if (!localStorage.getItem('kubepilot_opened_alert_id')) {
+        localStorage.setItem('kubepilot_opened_alert_id', String(newest));
+      }
+      dom.alertBadge.textContent = '0';
+      return;
+    }
+    // Badge shows count of alerts newer than what the user has opened.
+    const opened = Number(localStorage.getItem('kubepilot_opened_alert_id') || 0);
+    const badgeCount = events.filter((e) => e.id > opened).length;
+    dom.alertBadge.textContent = String(badgeCount);
+    if (fresh.length) setLastAlertId(newest);
+  } catch {
+    /* non-critical */
+  }
+}
+
+async function openAlerts() {
+  try {
+    const response = await fetch('/api/watcher/conversation');
+    if (!response.ok) throw new Error('Could not load alerts');
+    const conv = await response.json();
+    await openConversation(conv.id);
+    // Mark all current alerts as seen.
+    const evRes = await fetch('/api/watcher/events?limit=50');
+    if (evRes.ok) {
+      const d = await evRes.json();
+      const events = d.events || [];
+      if (events.length) {
+        localStorage.setItem('kubepilot_opened_alert_id', String(events[0].id));
+      }
+    }
+    dom.alertBadge.textContent = '0';
+  } catch (error) {
+    toast(error.message || 'Could not open alerts', 'err');
+  }
+}
+
 /* -------------------------------------------------------------------- boot */
 
 autoGrow();
@@ -784,6 +860,8 @@ ensureStream();
 refreshConversations();
 loadHealth();
 setInterval(loadHealth, 45000);
+pollWatcherAlerts();
+setInterval(pollWatcherAlerts, 30000);
 
 // Deep link: /?c=<conversation-id> opens that chat directly.
 const deepLink = new URLSearchParams(window.location.search).get('c');

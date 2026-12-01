@@ -22,6 +22,19 @@ Chats and the full tool trace of every answer are stored in SQLite under
 - **Graceful degradation** — if the MCP server is down, the app says so and
   answers from general knowledge; if the model is unavailable, it points at the fix.
 - **Tool inspector** — the *Tools* button lists all MCP tools with their schemas.
+- **Background watcher** — a lightweight loop (every 45 s by default) runs
+  `kubectl get pods -A` and records newly detected crash-looping, image-pull or
+  OOM-killed containers, deduplicated by `namespace + pod + restartCount` so an
+  ongoing crash is reported once. Results are available at `/api/watcher` and
+  `/api/watcher/events`.
+- **Google Chat alerts** — when a new unhealthy pod is detected, an RCA (reason,
+  events, logs) is posted to the Google Chat webhook configured via
+  `GOOGLE_CHAT_WEBHOOK_URL` (alias `GOOGLE_CHAT_SPACE_URL`). Leave unset to
+  disable.
+- **In-app alerts** — the same RCA is appended to a dedicated *Watcher alerts*
+  conversation (opened via the **Alerts** button in the top bar) and a toast +
+  badge notify you of new alerts while the page is open. Click **Alerts** to read
+  the RCA and clear the badge.
 
 ## Requirements
 
@@ -109,6 +122,11 @@ Copy `.env.example` to `.env` and edit as needed; environment variables also wor
 | `MAX_TOOL_RESULT_CHARS` | `6000` | Tool output truncated to this size |
 | `HISTORY_TURNS` | `4` | Prior messages sent to the model |
 | `WEBAPP_DATA_DIR` | `webapp/data` | Where `history.db` lives |
+| `WATCHER_ENABLED` | `true` | Enable the background pod watcher |
+| `WATCHER_INTERVAL_SECONDS` | `45` | Seconds between watcher checks |
+| `WATCHER_TIMEOUT` | `20` | Timeout for `kubectl get pods` |
+| `GOOGLE_CHAT_WEBHOOK_URL` | — | Google Chat space webhook URL for RCA alerts (alias `GOOGLE_CHAT_SPACE_URL`) |
+| `GOOGLE_CHAT_TIMEOUT` | `15` | Timeout for the Google Chat webhook POST |
 
 ## How the model calls tools
 
@@ -142,6 +160,10 @@ and its raw result are streamed to the UI and saved with the answer.
 | `PATCH /api/conversations/{id}` | Rename |
 | `DELETE /api/conversations/{id}` | Delete |
 | `POST /api/chat` | NDJSON event stream: `meta`, `status`, `token`, `reset`, `step`, `final`, `error`, `done` |
+| `GET /api/watcher` | Watcher status and last check result |
+| `GET /api/watcher/events` | Recorded watcher alerts (deduplicated) |
+| `POST /api/watcher/check` | Run a watcher check now |
+| `GET /api/watcher/conversation` | Get (or create) the dedicated watcher-alerts conversation |
 
 ## Notes
 

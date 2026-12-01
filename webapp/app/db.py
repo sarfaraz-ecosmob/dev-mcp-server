@@ -33,6 +33,23 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
     ON messages(conversation_id, id);
+
+CREATE TABLE IF NOT EXISTS watcher_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash          TEXT NOT NULL UNIQUE,
+    namespace     TEXT NOT NULL,
+    pod           TEXT NOT NULL,
+    container     TEXT,
+    reason        TEXT NOT NULL,
+    restart_count INTEGER NOT NULL DEFAULT 0,
+    phase         TEXT,
+    rca           TEXT,
+    first_seen    REAL NOT NULL,
+    last_seen     REAL NOT NULL,
+    seen_count    INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_watcher_events_last_seen
+    ON watcher_events(last_seen DESC);
 """
 
 
@@ -48,6 +65,10 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # Backwards-compatible migration for watcher_events.rca.
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(watcher_events)").fetchall()}
+        if "rca" not in cols:
+            conn.execute("ALTER TABLE watcher_events ADD COLUMN rca TEXT")
 
 
 def _title_from(text: str) -> str:
@@ -165,3 +186,89 @@ def get_messages(conv_id: str) -> list[dict[str, Any]]:
             item["steps"] = []
         messages.append(item)
     return messages
+
+
+def load_watcher_hashes() -> set[str]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT hash FROM watcher_events").fetchall()
+    return {row["hash"] for row in rows}
+
+
+def record_watcher_event(
+    digest: str,
+    namespace: str,
+    pod: str,
+    container: str,
+    reason: str,
+    restart_count: int,
+    phase: str | None,
+    now: float,
+    rca: str | None = None,
+) -> bool:
+    """Insert a new watcher event. Returns True if it was newly inserted."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO watcher_events "
+            "(hash, namespace, pod, container, reason, restart_count, phase, rca, "
+            " first_seen, last_seen, seen_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (digest, namespace, pod, container, reason, restart_count, phase, rca, now, now),
+        )
+        if cur.rowcount and cur.rowcount > 0:
+            return True
+        # Already existed: bump last_seen/seen_count (keep rca if provided).
+        if rca:
+            conn.execute(
+                "UPDATE watcher_events SET last_seen = ?, seen_count = seen_count + 1, rca = ? "
+                "WHERE hash = ?",
+                (now, rca, digest),
+            )
+        else:
+            conn.execute(
+                "UPDATE watcher_events SET last_seen = ?, seen_count = seen_count + 1 "
+                "WHERE hash = ?",
+                (now, digest),
+            )
+    return False
+
+
+def touch_watcher_event(digest: str, now: float) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE watcher_events SET last_seen = ?, seen_count = seen_count + 1 "
+            "WHERE hash = ?",
+            (now, digest),
+        )
+
+
+def list_watcher_events(limit: int = 50) -> list[dict[str, Any]]:
+    limit = max(1, min(limit, 500))
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, hash, namespace, pod, container, reason, restart_count, "
+            "phase, rca, first_seen, last_seen, seen_count FROM watcher_events "
+            "ORDER BY last_seen DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def count_watcher_events() -> int:
+    with _connect() as conn:
+        row = conn.execute("SELECT COUNT(*) AS c FROM watcher_events").fetchone()
+    return int(row["c"]) if row else 0
+
+
+WATCHER_CONVERSATION_TITLE = "⚠ Watcher alerts"
+
+
+def get_or_create_watcher_conversation() -> dict[str, Any]:
+    """Return the dedicated conversation used to surface watcher alerts in chat."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, title, created_at, updated_at FROM conversations WHERE title = ?",
+            (WATCHER_CONVERSATION_TITLE,),
+        ).fetchone()
+    if row:
+        return dict(row)
+    return create_conversation(WATCHER_CONVERSATION_TITLE)
