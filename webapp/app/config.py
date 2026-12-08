@@ -15,7 +15,7 @@ STATIC_DIR = BASE_DIR / "static"
 
 
 def _load_dotenv(path: Path) -> None:
-    """Tiny .env reader so the app has no hard dependency on python-dotenv."""
+    """Tiny .env reader — strips inline comments and surrounding quotes."""
     if not path.is_file():
         return
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -23,7 +23,10 @@ def _load_dotenv(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        # Strip inline comment: a space/tab followed by # is treated as comment start
+        value = value.split(" #")[0].split("\t#")[0]
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key.strip(), value)
 
 
 _load_dotenv(BASE_DIR / ".env")
@@ -64,10 +67,50 @@ HISTORY_MESSAGE_CHARS = int(os.getenv("HISTORY_MESSAGE_CHARS", "800"))
 DATA_DIR = Path(os.getenv("WEBAPP_DATA_DIR", str(BASE_DIR / "data")))
 DB_PATH = DATA_DIR / "history.db"
 
+# Tool approvals: tools whose name matches this pattern are paused for an
+# explicit approve/deny from the user before they run.
+MUTATING_TOOL_REGEX = os.getenv(
+    "MUTATING_TOOL_REGEX",
+    r"delete|apply|patch|scale|restart|rollout|drain|cordon|uncordon|evict|"
+    r"remove|create|update|edit|exec|kill|terminate|suspend|resume",
+)
+TOOL_APPROVAL_TIMEOUT = float(os.getenv("TOOL_APPROVAL_TIMEOUT", "180"))
+
+# ElevenLabs voice (speech-to-text + text-to-speech)
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
+ELEVENLABS_API_URL = os.getenv("ELEVENLABS_API_URL", "https://api.elevenlabs.io/v1").rstrip("/")
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB")
+ELEVENLABS_TTS_MODEL = os.getenv("ELEVENLABS_TTS_MODEL", "eleven_turbo_v2_5")
+ELEVENLABS_STT_MODEL = os.getenv("ELEVENLABS_STT_MODEL", "scribe_v1")
+ELEVENLABS_OUTPUT_FORMAT = os.getenv("ELEVENLABS_OUTPUT_FORMAT", "mp3_44100_128")
+ELEVENLABS_TIMEOUT = float(os.getenv("ELEVENLABS_TIMEOUT", "60"))
+# ElevenLabs caps a single TTS request; keep a margin below it.
+ELEVENLABS_MAX_CHARS = int(os.getenv("ELEVENLABS_MAX_CHARS", "4500"))
+# Hard cap for an uploaded recording (browser enforces a shorter limit).
+VOICE_MAX_UPLOAD_BYTES = int(os.getenv("VOICE_MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))
+# Speak-aloud choices exposed to the UI: "Name=voice_id" pairs.
+ELEVENLABS_VOICE_SPEED = float(os.getenv("ELEVENLABS_VOICE_SPEED", "1.0"))
+
+# Default mute window when a watcher alert is muted from the UI.
+ALERT_MUTE_HOURS = float(os.getenv("ALERT_MUTE_HOURS", "4"))
+# Escalate a repeated crash to critical after this many restarts.
+ALERT_CRITICAL_RESTARTS = int(os.getenv("ALERT_CRITICAL_RESTARTS", "5"))
+
 # Lightweight background watcher
 WATCHER_ENABLED = os.getenv("WATCHER_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 WATCHER_INTERVAL_SECONDS = int(os.getenv("WATCHER_INTERVAL_SECONDS", "45"))
 WATCHER_TIMEOUT = float(os.getenv("WATCHER_TIMEOUT", "20"))
+
+# Node health monitoring (feature #3)
+NODE_WATCHER_ENABLED = os.getenv("NODE_WATCHER_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+
+# PVC alert monitoring (feature #4)
+PVC_WATCHER_ENABLED = os.getenv("PVC_WATCHER_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+PVC_ALERT_PHASES = {
+    p.strip()
+    for p in os.getenv("PVC_ALERT_PHASES", "Pending,Lost").split(",")
+    if p.strip()
+}
 
 # Google Chat alerting for newly detected unhealthy pods
 GOOGLE_CHAT_WEBHOOK_URL = os.getenv(
@@ -75,6 +118,35 @@ GOOGLE_CHAT_WEBHOOK_URL = os.getenv(
     os.getenv("GOOGLE_CHAT_SPACE_URL", ""),
 ).strip()
 GOOGLE_CHAT_TIMEOUT = float(os.getenv("GOOGLE_CHAT_TIMEOUT", "15"))
+
+# Scheduled cluster digest posted to Google Chat (and the digest conversation)
+DIGEST_ENABLED = os.getenv("DIGEST_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+DIGEST_INTERVAL_SECONDS = int(os.getenv("DIGEST_INTERVAL_SECONDS", "86400"))
+# Optional fixed time-of-day for the digest, e.g. "09:00". If set, the digest
+# fires at that local time each day regardless of when the service started.
+# Leave blank to use the interval-based schedule (legacy behaviour).
+DIGEST_TIME = os.getenv("DIGEST_TIME", "").strip()
+
+# Deployment rollout tracking (feature #11)
+ROLLOUT_TRACKING_ENABLED = os.getenv("ROLLOUT_TRACKING_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+# Seconds to wait after restart_deployment before checking rollout status.
+ROLLOUT_CHECK_DELAY = int(os.getenv("ROLLOUT_CHECK_DELAY", "120"))
+# Total seconds to keep retrying before giving up.
+ROLLOUT_CHECK_TIMEOUT = int(os.getenv("ROLLOUT_CHECK_TIMEOUT", "600"))
+
+# Multi-cluster support (feature #15)
+# Comma-separated list of kubectl context names to monitor.
+# Leave blank to use the current default context only.
+KUBECONFIG_CONTEXTS_RAW = os.getenv("KUBECONFIG_CONTEXTS", "").strip()
+KUBECONFIG_CONTEXTS: list[str] = (
+    [c.strip() for c in KUBECONFIG_CONTEXTS_RAW.split(",") if c.strip()]
+    if KUBECONFIG_CONTEXTS_RAW
+    else []
+)
+
+# Chat history archiving — conversations older than this are auto-archived on startup.
+ARCHIVE_AFTER_DAYS = int(os.getenv("ARCHIVE_AFTER_DAYS", "15"))
+
 WATCHER_REASONS = {
     r.strip()
     for r in os.getenv(

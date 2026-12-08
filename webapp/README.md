@@ -11,6 +11,28 @@ Chats and the full tool trace of every answer are stored in SQLite under
 ## Features
 
 - **Streaming chat UI** — dark, responsive interface with a live typing answer.
+- **Action confirmations** — tools that change cluster state (`delete`, `scale`,
+  `restart`, `apply`, `drain`, …) pause mid-answer and show an Approve/Deny card.
+  Denied calls are never executed and the model is told so; unanswered approvals
+  time out as a denial. The bundled MCP server's `restart_deployment` and
+  `exec_in_pod` both match the default pattern, so they always ask first.
+- **Voice input** — click the mic in the composer, ask your question out loud, and
+  the transcript is sent automatically. Recording uses the browser's MediaRecorder
+  and is transcribed by ElevenLabs Scribe on the server.
+- **Read aloud** — every assistant answer has a speaker button that plays the
+  answer through ElevenLabs text-to-speech. Voice and speed are picked in the
+  voice settings popover; **speak as it streams** plays complete sentences while
+  the answer is still being generated.
+- **Follow-up suggestions** — every answer ends with up to three clickable
+  prompts derived from the tools that ran (pod logs, restarts, namespace
+  diagnosis) so the next question is one click away.
+- **Model picker** — choose the model per answer from the top bar; the choice is
+  remembered in the browser. OpenRouter fallbacks are listed too.
+- **Namespace scope** — pick a namespace in the top bar and the agent uses it
+  when a question does not name one. The current kubeconfig context is shown
+  next to the composer.
+- **Markdown export** — download any conversation, including its tool traces, as
+  a Markdown file for a ticket or incident channel.
 - **Visible request processing** — every answer shows a timeline of the MCP
   tools that were called, their arguments, latency and full (expandable) result,
   including errors.
@@ -32,9 +54,13 @@ Chats and the full tool trace of every answer are stored in SQLite under
   `GOOGLE_CHAT_WEBHOOK_URL` (alias `GOOGLE_CHAT_SPACE_URL`). Leave unset to
   disable.
 - **In-app alerts** — the same RCA is appended to a dedicated *Watcher alerts*
-  conversation (opened via the **Alerts** button in the top bar) and a toast +
-  badge notify you of new alerts while the page is open. Click **Alerts** to read
-  the RCA and clear the badge.
+  conversation and a toast + badge notify you of new alerts while the page is
+  open. The **Alerts** button opens an alert drawer with severity badges
+  (critical / warning / info), an **Investigate** action that starts a scoped
+  chat for that pod, and a **Mute 4h** action that silences a workload.
+- **Cluster digest** — once a day (configurable) a health summary of pods and
+  nodes is posted to Google Chat and stored in a *Cluster digest* conversation.
+  **Run digest now** in the alerts drawer builds one on demand.
 
 ## Requirements
 
@@ -125,6 +151,20 @@ Copy `.env.example` to `.env` and edit as needed; environment variables also wor
 | `WATCHER_ENABLED` | `true` | Enable the background pod watcher |
 | `WATCHER_INTERVAL_SECONDS` | `45` | Seconds between watcher checks |
 | `WATCHER_TIMEOUT` | `20` | Timeout for `kubectl get pods` |
+| `ELEVENLABS_API_KEY` | — | ElevenLabs key; unset disables voice input/output |
+| `ELEVENLABS_VOICE_ID` | `pNInz6obpgDQGcFmaJgB` | Default voice for read-aloud (Adam; free-plan safe) |
+| `ELEVENLABS_VOICES` | built-in list | Voices offered in the UI as `Name=id` pairs |
+| `ELEVENLABS_VOICE_SPEED` | `1.0` | Default speaking speed (0.7–1.2) |
+| `MUTATING_TOOL_REGEX` | delete/scale/restart/… | Tool names that require approval |
+| `TOOL_APPROVAL_TIMEOUT` | `180` | Seconds to wait for an approval before denying |
+| `ALERT_CRITICAL_RESTARTS` | `5` | Restarts that escalate an alert to critical |
+| `ALERT_MUTE_HOURS` | `4` | Default mute window from the alerts drawer |
+| `DIGEST_ENABLED` | `true` | Enable the scheduled cluster digest |
+| `DIGEST_INTERVAL_SECONDS` | `86400` | Seconds between digests |
+| `ELEVENLABS_TTS_MODEL` | `eleven_turbo_v2_5` | ElevenLabs text-to-speech model |
+| `ELEVENLABS_STT_MODEL` | `scribe_v1` | ElevenLabs speech-to-text model |
+| `ELEVENLABS_OUTPUT_FORMAT` | `mp3_44100_128` | Audio format requested for read-aloud |
+| `ELEVENLABS_TIMEOUT` | `60` | Timeout (seconds) for ElevenLabs calls |
 | `GOOGLE_CHAT_WEBHOOK_URL` | — | Google Chat space webhook URL for RCA alerts (alias `GOOGLE_CHAT_SPACE_URL`) |
 | `GOOGLE_CHAT_TIMEOUT` | `15` | Timeout for the Google Chat webhook POST |
 
@@ -154,14 +194,22 @@ and its raw result are streamed to the UI and saved with the answer.
 |---------------|---------|
 | `GET /api/health` | MCP + model status |
 | `GET /api/tools` | Tool list with JSON schemas |
+| `GET /api/models` | Models the picker can offer |
+| `GET /api/cluster/info` | Current kubeconfig context and namespaces |
+| `GET /api/conversations/{id}/export` | Conversation as a Markdown download |
+| `POST /api/chat/confirm` | Approve or deny a pending mutating tool call |
 | `GET /api/conversations` | Conversation list |
 | `POST /api/conversations` | Create a conversation |
 | `GET /api/conversations/{id}` | Conversation with messages and tool traces |
 | `PATCH /api/conversations/{id}` | Rename |
 | `DELETE /api/conversations/{id}` | Delete |
-| `POST /api/chat` | NDJSON event stream: `meta`, `status`, `token`, `reset`, `step`, `final`, `error`, `done` |
+| `POST /api/chat` | NDJSON event stream: `meta`, `status`, `token`, `reset`, `step`, `confirm`, `final`, `error`, `done` |
+| `POST /api/voice/transcribe` | Raw audio body → `{"text": "…"}` via ElevenLabs Scribe |
+| `POST /api/voice/speak` | `{"text": "…"}` → MP3 audio via ElevenLabs TTS |
 | `GET /api/watcher` | Watcher status and last check result |
-| `GET /api/watcher/events` | Recorded watcher alerts (deduplicated) |
+| `GET /api/watcher/events` | Recorded watcher alerts with severity |
+| `GET/POST/DELETE /api/watcher/mute` | List, add or remove workload alert mutes |
+| `POST /api/digest/run` | Build and deliver a cluster digest now |
 | `POST /api/watcher/check` | Run a watcher check now |
 | `GET /api/watcher/conversation` | Get (or create) the dedicated watcher-alerts conversation |
 

@@ -9,6 +9,7 @@ const dom = {
   input: qs('#input'),
   form: qs('#composer'),
   send: qs('#send'),
+  mic: qs('#mic'),
   list: qs('#conversation-list'),
   historyEmpty: qs('#history-empty'),
   historyCount: qs('#history-count'),
@@ -24,6 +25,27 @@ const dom = {
   drawerClose: qs('#drawer-close'),
   drawerSub: qs('#drawer-sub'),
   toolsList: qs('#tools-list'),
+  alertsDrawer: qs('#alerts-drawer'),
+  alertsScrim: qs('#alerts-scrim'),
+  alertsClose: qs('#alerts-close'),
+  alertsList: qs('#alerts-list'),
+  alertsSub: qs('#alerts-sub'),
+  alertsOpenChat: qs('#alerts-open-chat'),
+  alertsDigest: qs('#alerts-digest'),
+  scopeSelect: qs('#scope-select'),
+  scopeWrap: qs('#scope-wrap'),
+  modelSelect: qs('#model-select'),
+  exportBtn: qs('#export-btn'),
+  exportHtmlBtn: qs('#export-html-btn'),
+  voiceSettingsBtn: qs('#voice-settings-btn'),
+  voicePop: qs('#voice-pop'),
+  voicePopClose: qs('#voice-pop-close'),
+  voiceSelect: qs('#voice-select'),
+  voiceSpeed: qs('#voice-speed'),
+  voiceSpeedValue: qs('#voice-speed-value'),
+  voiceStream: qs('#voice-stream'),
+  metaScope: qs('#meta-scope'),
+  metaScopeSep: qs('#meta-scope-sep'),
   mcpDot: qs('#mcp-dot'),
   mcpValue: qs('#mcp-value'),
   modelDot: qs('#model-dot'),
@@ -36,6 +58,14 @@ const dom = {
   scrim: qs('#scrim'),
   menuBtn: qs('#menu-btn'),
   sidebarClose: qs('#sidebar-close'),
+  archiveToggle: qs('#archive-toggle'),
+  archiveCount: qs('#archive-count'),
+  archiveDrawer: qs('#archive-drawer'),
+  archiveScrim: qs('#archive-scrim'),
+  archiveDrawerClose: qs('#archive-drawer-close'),
+  archiveDrawerSub: qs('#archive-drawer-sub'),
+  archiveList: qs('#archive-list'),
+  archiveSearch: qs('#archive-search'),
 };
 
 const state = {
@@ -44,7 +74,23 @@ const state = {
   toolsLoaded: false,
   health: null,
   stream: null,
+  voice: { available: false, stt: false, tts: false, voices: [], speed: 1 },
+  context: '',
 };
+
+const prefs = {
+  model: localStorage.getItem('kubepilot_model') || '',
+  namespace: localStorage.getItem('kubepilot_namespace') || '',
+  context: localStorage.getItem('kubepilot_context') || '',
+  voiceId: localStorage.getItem('kubepilot_voiceId') || '',
+  speed: Number(localStorage.getItem('kubepilot_speed')) || 1,
+  streamSpeech: localStorage.getItem('kubepilot_streamSpeech') === '1',
+};
+
+function savePref(key, value) {
+  localStorage.setItem(`kubepilot_${key}`, String(value));
+  prefs[key] = value;
+}
 
 /* ------------------------------------------------------------------ utils */
 
@@ -61,6 +107,17 @@ function relTime(seconds) {
   if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
   if (diff < 604800) return `${Math.floor(diff / 86400)}d`;
   return new Date(seconds * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function formatMsgTime(epochSeconds) {
+  const d = new Date(epochSeconds * 1000);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const full = d.toLocaleString(undefined, {
+    weekday: 'short', year: 'numeric', month: 'short',
+    day: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
+  return { label: `${hh}:${mm}`, title: full };
 }
 
 function toast(message, kind = '') {
@@ -234,19 +291,22 @@ function stepNode(step) {
   const item = document.createElement('li');
   item.className = `step ${step.status || 'running'}`;
   item.dataset.stepId = String(step.id);
-  const failed = step.status === 'error';
+  const failed = step.status === 'error' || step.status === 'denied';
   const result = step.result || '';
   const size = result.length > 1024 ? `${(result.length / 1024).toFixed(1)} KB` : `${result.length} B`;
+  const timeLabel = step.status === 'running'
+    ? 'running'
+    : step.status === 'denied' ? 'denied' : `${step.duration_ms || 0} ms`;
   item.innerHTML = `
     <div class="step-marker"><span class="step-dot"></span></div>
     <div class="step-body">
       <div class="step-top">
         <span class="step-tool">${escapeHtml(step.tool || 'tool')}</span>
-        <span class="step-time">${step.status === 'running' ? 'running' : `${step.duration_ms || 0} ms`}</span>
+        <span class="step-time">${timeLabel}</span>
       </div>
       <div class="step-args">${formatArgs(step.args)}</div>
       ${result ? `<details class="step-result">
-          <summary>${failed ? 'Error' : 'Result'} · ${size}</summary>
+          <summary>${step.status === 'denied' ? 'Denied' : failed ? 'Error' : 'Result'} · ${size}</summary>
           <pre>${escapeHtml(result)}</pre>
         </details>` : ''}
     </div>`;
@@ -277,6 +337,63 @@ function traceInteractions(scope) {
   });
 }
 
+/* -------------------------------------------------------------- follow-ups */
+
+function followupPrompts(question, steps, answer) {
+  const pods = new Set();
+  const namespaces = new Set();
+  (steps || []).forEach((step) => {
+    const args = step.args || {};
+    ['pod', 'pod_name', 'name'].forEach((key) => {
+      const value = args[key];
+      if (typeof value === 'string' && value && !value.startsWith('<') && value.length < 80) {
+        pods.add(value);
+      }
+    });
+    if (typeof args.namespace === 'string' && args.namespace) namespaces.add(args.namespace);
+  });
+
+  const prompts = [];
+  const pod = Array.from(pods)[0];
+  const namespace = Array.from(namespaces)[0];
+  if (pod) {
+    prompts.push(`Show me the logs for pod ${pod}`);
+    prompts.push(`Why does ${pod} keep restarting?`);
+  }
+  if (namespace) {
+    prompts.push(`Diagnose namespace ${namespace}`);
+  }
+  prompts.push(
+    'Give me a health summary of my cluster',
+    'Are any pods crash-looping right now?',
+    'Show pods stuck in Pending',
+  );
+
+  const seen = new Set();
+  const normalizedQuestion = String(question || '').trim().toLowerCase();
+  return prompts.filter((prompt) => {
+    if (prompt.toLowerCase() === normalizedQuestion) return false;
+    if (seen.has(prompt)) return false;
+    seen.add(prompt);
+    return true;
+  }).slice(0, 3);
+}
+
+function renderFollowups(body, prompts) {
+  if (!prompts || !prompts.length) return;
+  const row = document.createElement('div');
+  row.className = 'followups';
+  prompts.forEach((prompt) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'followup';
+    button.textContent = prompt;
+    button.addEventListener('click', () => sendMessage(prompt));
+    row.append(button);
+  });
+  body.append(row);
+}
+
 /* --------------------------------------------------------------- messages */
 
 function hideEmptyState() {
@@ -299,19 +416,31 @@ function ensureStream() {
   return state.stream;
 }
 
-function appendUserMessage(text) {
+function appendUserMessage(text, epochSeconds) {
   hideEmptyState();
   const wrap = document.createElement('div');
   wrap.className = 'msg user';
+
+  const body = document.createElement('div');
+  body.className = 'user-body';
+
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
   bubble.textContent = text;
-  wrap.append(bubble);
+
+  const ts = formatMsgTime(epochSeconds || Date.now() / 1000);
+  const time = document.createElement('div');
+  time.className = 'msg-time';
+  time.textContent = ts.label;
+  time.title = ts.title;
+
+  body.append(bubble, time);
+  wrap.append(body);
   ensureStream().append(wrap);
   scrollToBottom();
 }
 
-function staticAssistantMessage(content, steps) {
+function staticAssistantMessage(content, steps, epochSeconds) {
   const wrap = document.createElement('div');
   wrap.className = 'msg assistant';
 
@@ -336,12 +465,20 @@ function staticAssistantMessage(content, steps) {
   bubble.className = 'bubble';
   bubble.innerHTML = renderMarkdown(content || '');
   body.append(bubble);
+  addSpeakButton(body, content);
+
+  const ts = formatMsgTime(epochSeconds || Date.now() / 1000);
+  const time = document.createElement('div');
+  time.className = 'msg-time';
+  time.textContent = ts.label;
+  time.title = ts.title;
+  body.append(time);
 
   wrap.append(avatar, body);
   ensureStream().append(wrap);
 }
 
-function createStreamingAssistant() {
+function createStreamingAssistant(question) {
   hideEmptyState();
   const wrap = document.createElement('div');
   wrap.className = 'msg assistant';
@@ -361,6 +498,12 @@ function createStreamingAssistant() {
   thinking.className = 'thinking';
   thinking.innerHTML = '<span class="bars"><i></i><i></i><i></i><i></i></span>'
     + '<span class="thinking-text">Connecting…</span>';
+
+  const time = document.createElement('div');
+  time.className = 'msg-time';
+  const nowTs = formatMsgTime(Date.now() / 1000);
+  time.textContent = nowTs.label;
+  time.title = nowTs.title;
 
   body.append(bubble, thinking);
   wrap.append(avatar, body);
@@ -409,6 +552,45 @@ function createStreamingAssistant() {
       body.append(note);
       scrollToBottom();
     },
+    requestApproval(step, token) {
+      if (finished) return;
+      const card = document.createElement('div');
+      card.className = 'confirm-card';
+      card.innerHTML = `
+        <div class="confirm-head"><span>⚠</span> Approval required</div>
+        <p>KubePilot wants to run <code>${escapeHtml(step.tool || 'tool')}</code>,
+          which changes cluster state.</p>
+        <div class="confirm-args">${formatArgs(step.args)}</div>
+        <div class="confirm-actions">
+          <button type="button" class="approve-btn">Approve</button>
+          <button type="button" class="deny-btn">Deny</button>
+        </div>`;
+      body.append(card);
+      scrollToBottom();
+      const decide = async (approved) => {
+        card.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+        card.classList.add(approved ? 'approved' : 'denied');
+        try {
+          const response = await fetch('/api/chat/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token, approved }),
+          });
+          const actions = card.querySelector('.confirm-actions');
+          if (!response.ok) {
+            if (actions) actions.textContent = 'Expired';
+            return;
+          }
+          if (actions) actions.textContent = approved ? 'Approved — running…' : 'Denied — not executed.';
+        } catch {
+          const actions = card.querySelector('.confirm-actions');
+          if (actions) actions.textContent = 'Expired';
+          toast('Could not send the approval.', 'err');
+        }
+      };
+      card.querySelector('.approve-btn').addEventListener('click', () => decide(true));
+      card.querySelector('.deny-btn').addEventListener('click', () => decide(false));
+    },
     finish(raw, done) {
       if (finished) return;
       finished = true;
@@ -429,12 +611,287 @@ function createStreamingAssistant() {
         trace.querySelector('.trace-status').textContent =
           failed ? `${steps.size} tool${steps.size === 1 ? '' : 's'} · issues` : 'done';
       }
+      addSpeakButton(body, content);
+      // Update timestamp with the server-authoritative created_at if available,
+      // then append the time element so it sits after speak button / followups.
+      if (done && done.message && done.message.created_at) {
+        const ts = formatMsgTime(done.message.created_at);
+        time.textContent = ts.label;
+        time.title = ts.title;
+      }
+      body.append(time);
+      flushStreamSpeech();
+      renderFollowups(body, followupPrompts(question, Array.from(steps.values()), content));
       if (done && done.error) api.showError(done.error);
       if (done && done.message) wrap.dataset.messageId = String(done.message.id);
       if (nearBottom()) scrollToBottom();
     },
   };
   return api;
+}
+
+/* ------------------------------------------------------------------- voice */
+
+const SPEAKER_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">'
+  + '<path d="M4 9v6h4l5 4V5L8 9H4z" fill="none" stroke="currentColor" stroke-width="1.8" '
+  + 'stroke-linejoin="round"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12" '
+  + 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+
+const audioState = { audio: null, button: null, url: null };
+const streamSpeech = { queue: [], playing: false, buffer: '', audio: null, url: null, epoch: 0 };
+
+function voiceRequest() {
+  const body = { speed: prefs.speed };
+  if (prefs.voiceId) body.voice_id = prefs.voiceId;
+  return body;
+}
+
+async function ttsFetchUrl(text) {
+  const response = await fetch('/api/voice/speak', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, ...voiceRequest() }),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.error || `Voice failed with HTTP ${response.status}`);
+  }
+  return URL.createObjectURL(await response.blob());
+}
+
+function resetStreamSpeech() {
+  streamSpeech.epoch += 1;
+  streamSpeech.queue = [];
+  streamSpeech.buffer = '';
+  if (streamSpeech.audio) {
+    try { streamSpeech.audio.pause(); } catch { /* already stopped */ }
+    streamSpeech.audio.src = '';
+    streamSpeech.audio = null;
+  }
+  if (streamSpeech.url) {
+    URL.revokeObjectURL(streamSpeech.url);
+    streamSpeech.url = null;
+  }
+}
+
+async function playStreamSpeech() {
+  if (streamSpeech.playing) return;
+  const text = streamSpeech.queue.shift();
+  if (!text) return;
+  streamSpeech.playing = true;
+  const epoch = streamSpeech.epoch;
+  try {
+    const url = await ttsFetchUrl(text);
+    if (epoch !== streamSpeech.epoch) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    streamSpeech.url = url;
+    const audio = new Audio(url);
+    streamSpeech.audio = audio;
+    await audio.play();
+    await new Promise((resolve) => {
+      audio.onended = resolve;
+      audio.onerror = resolve;
+    });
+  } catch {
+    /* skip this sentence and keep going */
+  } finally {
+    streamSpeech.playing = false;
+    if (streamSpeech.url) URL.revokeObjectURL(streamSpeech.url);
+    streamSpeech.url = null;
+    streamSpeech.audio = null;
+    if (streamSpeech.queue.length) playStreamSpeech();
+  }
+}
+
+function feedStreamSpeech(chunk) {
+  if (!prefs.streamSpeech || !state.voice.tts) return;
+  streamSpeech.buffer += chunk;
+  let cut;
+  while ((cut = streamSpeech.buffer.search(/[.!?…](\s|$)/)) >= 0) {
+    const sentence = speakable(streamSpeech.buffer.slice(0, cut + 1));
+    streamSpeech.buffer = streamSpeech.buffer.slice(cut + 2);
+    if (sentence.length > 12) streamSpeech.queue.push(sentence);
+  }
+  if (streamSpeech.buffer.length > 220) {
+    const text = speakable(streamSpeech.buffer);
+    streamSpeech.buffer = '';
+    if (text) streamSpeech.queue.push(text);
+  }
+  playStreamSpeech();
+}
+
+function flushStreamSpeech() {
+  if (!prefs.streamSpeech || !state.voice.tts) {
+    streamSpeech.buffer = '';
+    return;
+  }
+  const rest = speakable(streamSpeech.buffer);
+  streamSpeech.buffer = '';
+  if (rest.length > 3) streamSpeech.queue.push(rest);
+  playStreamSpeech();
+}
+
+/* Strip markdown so the synthesiser does not read fences, asterisks or pipes. */
+function speakable(source) {
+  return String(source || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+[.)]\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/[*_]{1,2}([^*_]+)[*_]{1,2}/g, '$1')
+    .replace(/^\s*&gt;\s?/gm, '')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stopSpeech() {
+  resetStreamSpeech();
+  const { audio, button, url } = audioState;
+  audioState.audio = null;
+  audioState.button = null;
+  audioState.url = null;
+  if (audio) {
+    try { audio.pause(); } catch { /* already stopped */ }
+    audio.src = '';
+  }
+  if (url) URL.revokeObjectURL(url);
+  if (button) button.classList.remove('speaking');
+}
+
+function addSpeakButton(body, content) {
+  const text = speakable(content || '');
+  if (!text) return;
+  const row = document.createElement('div');
+  row.className = 'msg-actions';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'speak-btn';
+  button.title = 'Read aloud';
+  button.setAttribute('aria-label', 'Read answer aloud');
+  button.innerHTML = SPEAKER_SVG;
+  button.hidden = !state.voice.tts;
+  button.addEventListener('click', () => speak(text, button));
+  row.append(button);
+  body.append(row);
+}
+
+async function speak(text, button) {
+  if (!state.voice.tts) {
+    toast('Voice output is disabled. Set ELEVENLABS_API_KEY in webapp/.env.', 'err');
+    return;
+  }
+  if (audioState.button === button) { stopSpeech(); return; }
+  stopSpeech();
+  button.classList.add('speaking');
+  button.disabled = true;
+  audioState.button = button;
+  try {
+    const url = await ttsFetchUrl(text);
+    const audio = new Audio(url);
+    audioState.audio = audio;
+    audioState.url = url;
+    audio.onended = stopSpeech;
+    audio.onerror = () => { stopSpeech(); toast('Could not play the audio.', 'err'); };
+    await audio.play();
+  } catch (error) {
+    stopSpeech();
+    toast(error.message || 'Voice playback failed', 'err');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+const recorder = { media: null, chunks: [], stream: null, timer: null };
+
+function setRecording(on) {
+  dom.mic.classList.toggle('recording', on);
+  dom.mic.title = on ? 'Stop recording' : 'Ask by voice';
+  dom.mic.setAttribute('aria-label', on ? 'Stop voice input' : 'Start voice input');
+}
+
+async function toggleMic() {
+  if (dom.mic.classList.contains('transcribing')) return;
+  if (recorder.media && recorder.media.state === 'recording') {
+    recorder.media.stop();
+    return;
+  }
+  if (!state.voice.stt) {
+    toast('Voice input is disabled. Set ELEVENLABS_API_KEY in webapp/.env.', 'err');
+    return;
+  }
+  if (state.busy) { toast('Wait for the current answer to finish.'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    toast('This browser does not support voice recording.', 'err');
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const media = new MediaRecorder(stream);
+    recorder.chunks = [];
+    recorder.stream = stream;
+    recorder.media = media;
+    media.ondataavailable = (event) => {
+      if (event.data && event.data.size) recorder.chunks.push(event.data);
+    };
+    media.onstop = finishRecording;
+    media.start();
+    setRecording(true);
+    toast('Listening… click the mic again to stop.');
+    recorder.timer = setTimeout(() => {
+      if (recorder.media && recorder.media.state === 'recording') recorder.media.stop();
+    }, 60000);
+  } catch (error) {
+    setRecording(false);
+    const message = error && error.name === 'NotAllowedError'
+      ? 'Microphone permission denied.'
+      : `Could not start recording: ${(error && error.message) || error}`;
+    toast(message, 'err');
+  }
+}
+
+async function finishRecording() {
+  const chunks = recorder.chunks.slice();
+  const stream = recorder.stream;
+  const type = (recorder.media && recorder.media.mimeType) || 'audio/webm';
+  clearTimeout(recorder.timer);
+  recorder.timer = null;
+  recorder.media = null;
+  recorder.stream = null;
+  recorder.chunks = [];
+  if (stream) stream.getTracks().forEach((track) => track.stop());
+  setRecording(false);
+
+  if (!chunks.length) { toast('No audio was captured.', 'err'); return; }
+
+  dom.mic.classList.add('transcribing');
+  try {
+    const response = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': type },
+      body: new Blob(chunks, { type }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `Transcription failed with HTTP ${response.status}`);
+    }
+    const text = (data.text || '').trim();
+    if (!text) { toast('No speech detected — try again.'); return; }
+    dom.input.value = text;
+    autoGrow();
+    await sendMessage(text);
+  } catch (error) {
+    toast(error.message || 'Transcription failed', 'err');
+  } finally {
+    dom.mic.classList.remove('transcribing');
+  }
 }
 
 /* ------------------------------------------------------------------- chat */
@@ -451,19 +908,27 @@ async function sendMessage(text) {
   if (state.busy) return;
   const message = (text || '').trim();
   if (!message) return;
+  stopSpeech();
 
   appendUserMessage(message);
   dom.input.value = '';
   autoGrow();
   setBusy(true);
-  const assistant = createStreamingAssistant();
+  resetStreamSpeech();
+  const assistant = createStreamingAssistant(message);
   let raw = '';
 
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, conversation_id: state.conversationId }),
+      body: JSON.stringify({
+        message,
+        conversation_id: state.conversationId,
+        model: prefs.model || undefined,
+        namespace: prefs.namespace || undefined,
+        context: prefs.context || undefined,
+      }),
     });
 
     if (!response.ok) {
@@ -491,9 +956,14 @@ async function sendMessage(text) {
         if (event.type === 'token') {
           raw += event.text;
           assistant.setText(raw);
+          feedStreamSpeech(event.text);
         } else if (event.type === 'reset') {
           raw = '';
           assistant.setText('');
+          resetStreamSpeech();
+        } else if (event.type === 'confirm') {
+          assistant.setStatus('Waiting for your approval…');
+          assistant.requestApproval(event.step, event.token);
         } else if (event.type === 'status') {
           assistant.setStatus(event.text);
         } else if (event.type === 'step') {
@@ -583,12 +1053,13 @@ async function openConversation(id) {
     state.conversationId = data.id;
     dom.title.textContent = data.title || 'Chat';
     dom.sub.textContent = `${(data.messages || []).length} messages · saved locally`;
+    if (dom.exportHtmlBtn) dom.exportHtmlBtn.style.display = '';
     ensureStream().innerHTML = '';
     dom.emptyState.hidden = true;
 
     (data.messages || []).forEach((message) => {
-      if (message.role === 'user') appendUserMessage(message.content);
-      else staticAssistantMessage(message.content, message.steps);
+      if (message.role === 'user') appendUserMessage(message.content, message.created_at);
+      else staticAssistantMessage(message.content, message.steps, message.created_at);
     });
     traceInteractions(dom.messages);
     markActive(id);
@@ -618,6 +1089,7 @@ function markActive(id) {
 }
 
 function newChat() {
+  stopSpeech();
   state.conversationId = null;
   dom.title.textContent = 'New chat';
   dom.sub.textContent = 'Live Kubernetes answers from your local MCP server';
@@ -650,6 +1122,11 @@ async function loadHealth() {
     dom.heroModel.textContent = ollama.model || 'your model';
     if (mcpOk) dom.toolBadge.textContent = String(data.mcp.tool_count);
 
+    state.voice = data.voice || { available: false, stt: false, tts: false };
+    dom.mic.hidden = !state.voice.stt;
+    qsa('.speak-btn').forEach((button) => { button.hidden = !state.voice.tts; });
+    populateVoices();
+
     if (!mcpOk) {
       toast(`MCP server unreachable at ${data.mcp.url}. Start server.py in SSE mode.`, 'err');
     } else if (!ollama.available) {
@@ -660,6 +1137,239 @@ async function loadHealth() {
     dom.mcpValue.textContent = 'error';
     dom.metaConn.textContent = 'backend unreachable';
   }
+}
+
+/* ---------------------------------------------------------- model and scope */
+
+async function loadModels() {
+  try {
+    const response = await fetch('/api/models');
+    if (!response.ok) return;
+    const data = await response.json();
+    const models = data.models || [];
+    dom.modelSelect.innerHTML = '';
+    models.forEach((name) => {
+      const option = document.createElement('option');
+      option.value = name;
+      option.textContent = name;
+      dom.modelSelect.append(option);
+    });
+    if (!models.length) return;
+    const chosen = models.includes(prefs.model) ? prefs.model : (data.current || models[0]);
+    dom.modelSelect.value = chosen;
+    prefs.model = chosen;
+  } catch {
+    /* the picker simply stays empty */
+  }
+}
+
+async function loadScope() {
+  try {
+    const response = await fetch('/api/cluster/info');
+    if (!response.ok) throw new Error('scope unavailable');
+    const data = await response.json();
+    state.context = data.context || '';
+    prefs.context = state.context;
+    dom.scopeSelect.innerHTML = '<option value="">all</option>';
+    (data.namespaces || []).forEach((namespace) => {
+      const option = document.createElement('option');
+      option.value = namespace;
+      option.textContent = namespace;
+      dom.scopeSelect.append(option);
+    });
+    if (prefs.namespace && (data.namespaces || []).includes(prefs.namespace)) {
+      dom.scopeSelect.value = prefs.namespace;
+    } else {
+      prefs.namespace = '';
+      dom.scopeSelect.value = '';
+    }
+    dom.scopeWrap.title = data.context
+      ? `Namespace scope · context ${data.context}`
+      : 'Namespace scope';
+    if (data.error) dom.scopeWrap.title = data.error;
+    updateScopeMeta();
+  } catch {
+    dom.scopeWrap.title = 'MCP/kubectl unavailable — namespace scope disabled';
+  }
+}
+
+function updateScopeMeta() {
+  const parts = [];
+  if (prefs.namespace) parts.push(`ns: ${prefs.namespace}`);
+  if (state.context) parts.push(state.context);
+  dom.metaScope.textContent = parts.join(' · ');
+  dom.metaScope.hidden = !parts.length;
+  dom.metaScopeSep.hidden = !parts.length;
+}
+
+/* ------------------------------------------------------------ voice prefs */
+
+function populateVoices() {
+  const voices = state.voice.voices || [];
+  dom.voiceSelect.innerHTML = '';
+  voices.forEach((voice) => {
+    const option = document.createElement('option');
+    option.value = voice.id;
+    option.textContent = voice.name;
+    dom.voiceSelect.append(option);
+  });
+  const known = voices.some((voice) => voice.id === prefs.voiceId);
+  const chosen = known ? prefs.voiceId : (state.voice.voice_id || (voices[0] || {}).id || '');
+  prefs.voiceId = chosen;
+  if (chosen) dom.voiceSelect.value = chosen;
+
+  const speed = Number(prefs.speed) || Number(state.voice.speed) || 1;
+  prefs.speed = speed;
+  dom.voiceSpeed.value = String(speed);
+  dom.voiceSpeedValue.textContent = `${speed.toFixed(2).replace(/\.?0+$/, '')}×`;
+  dom.voiceStream.checked = prefs.streamSpeech;
+  dom.voiceSettingsBtn.hidden = !state.voice.tts;
+}
+
+function toggleVoicePop(force) {
+  const open = force !== undefined ? force : dom.voicePop.hidden;
+  dom.voicePop.hidden = !open;
+}
+
+/* ---------------------------------------------------------------- export */
+
+function exportChat() {
+  if (!state.conversationId) {
+    toast('Open or start a chat before exporting.');
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = `/api/conversations/${state.conversationId}/export`;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+function exportChatHtml() {
+  if (!state.conversationId) {
+    toast('Open or start a chat before exporting.');
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = `/api/conversations/${state.conversationId}/export?format=html`;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+/* --------------------------------------------------------------- archive */
+
+async function openArchive() {
+  dom.archiveDrawer.hidden = false;
+  dom.archiveScrim.hidden = false;
+  dom.archiveSearch.value = '';
+  await loadArchive('');
+}
+
+function closeArchive() {
+  dom.archiveDrawer.hidden = true;
+  dom.archiveScrim.hidden = true;
+}
+
+async function loadArchive(q) {
+  dom.archiveList.innerHTML = '<div class="history-empty">Loading archive…</div>';
+  try {
+    const url = `/api/archive${q ? `?q=${encodeURIComponent(q)}` : ''}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Archive unavailable');
+    const data = await response.json();
+    const items = data.conversations || [];
+    dom.archiveDrawerSub.textContent = items.length
+      ? `${items.length} archived chat${items.length === 1 ? '' : 's'}${q ? ` matching "${q}"` : ''}`
+      : q ? `No archived chats match "${q}"` : 'No archived chats yet — chats older than 15 days are archived automatically.';
+    dom.archiveCount.textContent = items.length ? String(items.length) : '';
+    dom.archiveList.innerHTML = '';
+    if (!items.length) {
+      dom.archiveList.innerHTML = '<div class="history-empty">Nothing here yet.</div>';
+      return;
+    }
+    items.forEach((item) => {
+      const card = document.createElement('div');
+      card.className = 'archive-card';
+      const archivedDate = item.archived_at
+        ? new Date(item.archived_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+        : '—';
+      const updatedDate = new Date(item.updated_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+      card.innerHTML = `
+        <div class="archive-card-title">${escapeHtml(item.title || 'Untitled')}</div>
+        <div class="archive-card-meta">
+          <span>Last active: ${updatedDate}</span>
+          <span>Archived: ${archivedDate}</span>
+          <span>${item.message_count || 0} messages</span>
+        </div>
+        <div class="archive-card-actions">
+          <button class="alert-btn primary arc-open" data-id="${item.id}">Open</button>
+          <button class="alert-btn arc-restore" data-id="${item.id}">Restore</button>
+          <button class="alert-btn arc-export-md" data-id="${item.id}">↓ MD</button>
+          <button class="alert-btn arc-export-html" data-id="${item.id}">↓ HTML</button>
+        </div>`;
+      card.querySelector('.arc-open').addEventListener('click', async () => {
+        closeArchive();
+        await openConversation(item.id);
+      });
+      card.querySelector('.arc-restore').addEventListener('click', async () => {
+        await restoreConversation(item.id, item.title);
+        await loadArchive(dom.archiveSearch.value.trim());
+        refreshConversations();
+      });
+      card.querySelector('.arc-export-md').addEventListener('click', () => {
+        const link = document.createElement('a');
+        link.href = `/api/conversations/${item.id}/export`;
+        link.download = '';
+        document.body.append(link); link.click(); link.remove();
+      });
+      card.querySelector('.arc-export-html').addEventListener('click', () => {
+        const link = document.createElement('a');
+        link.href = `/api/conversations/${item.id}/export?format=html`;
+        link.download = '';
+        document.body.append(link); link.click(); link.remove();
+      });
+      dom.archiveList.append(card);
+    });
+  } catch (error) {
+    dom.archiveList.innerHTML = `<div class="error-note"><span>⚠</span><span>${escapeHtml(error.message)}</span></div>`;
+  }
+}
+
+async function archiveCurrentConversation() {
+  if (!state.conversationId) { toast('No active conversation to archive.'); return; }
+  try {
+    const response = await fetch(`/api/conversations/${state.conversationId}/archive`, { method: 'POST' });
+    if (!response.ok) throw new Error('Archive failed');
+    toast('Conversation archived');
+    newChat();
+    refreshConversations();
+    refreshArchiveCount();
+  } catch (error) {
+    toast(error.message || 'Could not archive', 'err');
+  }
+}
+
+async function restoreConversation(id, title) {
+  try {
+    const response = await fetch(`/api/conversations/${id}/unarchive`, { method: 'POST' });
+    if (!response.ok) throw new Error('Restore failed');
+    toast(`"${title || 'Chat'}" restored to history`);
+  } catch (error) {
+    toast(error.message || 'Could not restore', 'err');
+  }
+}
+
+async function refreshArchiveCount() {
+  try {
+    const response = await fetch('/api/archive');
+    if (!response.ok) return;
+    const data = await response.json();
+    const count = (data.conversations || []).length;
+    dom.archiveCount.textContent = count ? String(count) : '';
+  } catch { /* non-critical */ }
 }
 
 /* ------------------------------------------------------------------- tools */
@@ -745,6 +1455,8 @@ qsa('.suggestion').forEach((button) => {
   button.addEventListener('click', () => sendMessage(button.dataset.prompt || button.textContent));
 });
 
+dom.mic.addEventListener('click', toggleMic);
+
 dom.newChat.addEventListener('click', newChat);
 dom.toolsBtn.addEventListener('click', openTools);
 dom.alertsBtn.addEventListener('click', openAlerts);
@@ -772,7 +1484,10 @@ dom.modelValue.parentElement.addEventListener('click', () => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     closeTools();
+    closeAlerts();
+    toggleVoicePop(false);
     closeSidebar();
+    stopSpeech();
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
@@ -832,33 +1547,226 @@ async function pollWatcherAlerts() {
   }
 }
 
+function severityOf(event) {
+  return ['critical', 'warning', 'info'].includes(event.severity) ? event.severity : 'warning';
+}
+
+function alertCard(event, muted) {
+  const severity = severityOf(event);
+  const card = document.createElement('div');
+  card.className = `alert-card sev-${severity}`;
+  card.innerHTML = `
+    <div class="alert-top">
+      <span class="sev-chip sev-${severity}">${severity}</span>
+      <span class="alert-reason">${escapeHtml(event.reason || 'unhealthy')}</span>
+      <span class="alert-time">${relTime(event.last_seen)}</span>
+    </div>
+    <div class="alert-pod">${escapeHtml(event.namespace)}/${escapeHtml(event.pod)}</div>
+    <div class="alert-meta">container ${escapeHtml(event.container || '—')} · restarts ${event.restart_count || 0}${
+      event.seen_count > 1 ? ` · seen ${event.seen_count}×` : ''}${muted ? ' · muted' : ''}</div>
+    <div class="alert-actions"></div>`;
+
+  const actions = card.querySelector('.alert-actions');
+  const investigate = document.createElement('button');
+  investigate.type = 'button';
+  investigate.className = 'alert-btn primary';
+  investigate.textContent = 'Investigate';
+  investigate.addEventListener('click', () => investigateAlert(event));
+  actions.append(investigate);
+
+  const mute = document.createElement('button');
+  mute.type = 'button';
+  mute.className = 'alert-btn';
+  mute.textContent = muted ? 'Unmute' : 'Mute 4h';
+  mute.addEventListener('click', () => (muted ? unmuteAlert(event) : muteAlert(event)));
+  actions.append(mute);
+  return card;
+}
+
+function renderAlerts(events, mutes) {
+  const mutedKeys = new Set(mutes.map((mute) => `${mute.namespace}/${mute.pod}`));
+  const critical = events.filter((event) => severityOf(event) === 'critical').length;
+  dom.alertsSub.textContent = events.length
+    ? `${events.length} alert${events.length === 1 ? '' : 's'} · ${critical} critical · ${mutes.length} muted`
+    : 'No alerts recorded yet.';
+  dom.alertsList.innerHTML = '';
+  if (!events.length) {
+    dom.alertsList.innerHTML = '<div class="history-empty">Nothing unhealthy has been detected.</div>';
+    return;
+  }
+  events.forEach((event) => {
+    dom.alertsList.append(alertCard(event, mutedKeys.has(`${event.namespace}/${event.pod}`)));
+  });
+}
+
+async function loadAlerts() {
+  dom.alertsList.innerHTML = '<div class="history-empty">Loading alerts…</div>';
+  try {
+    const [eventsRes, mutesRes] = await Promise.all([
+      fetch('/api/watcher/events?limit=100'),
+      fetch('/api/watcher/mute'),
+    ]);
+    const events = eventsRes.ok ? ((await eventsRes.json()).events || []) : [];
+    const mutes = mutesRes.ok ? ((await mutesRes.json()).mutes || []) : [];
+    renderAlerts(events, mutes);
+  } catch (error) {
+    dom.alertsSub.textContent = 'Alerts unavailable';
+    dom.alertsList.innerHTML = `<div class="error-note"><span>⚠</span><span>${escapeHtml(error.message)}</span></div>`;
+  }
+}
+
 async function openAlerts() {
+  dom.alertsDrawer.hidden = false;
+  dom.alertsScrim.hidden = false;
+  dom.alertBadge.textContent = '0';
+  localStorage.setItem('kubepilot_opened_alert_id', String(lastAlertId()));
+  await loadAlerts();
+}
+
+function closeAlerts() {
+  dom.alertsDrawer.hidden = true;
+  dom.alertsScrim.hidden = true;
+}
+
+async function openAlertsChat() {
   try {
     const response = await fetch('/api/watcher/conversation');
     if (!response.ok) throw new Error('Could not load alerts');
     const conv = await response.json();
+    closeAlerts();
     await openConversation(conv.id);
-    // Mark all current alerts as seen.
-    const evRes = await fetch('/api/watcher/events?limit=50');
-    if (evRes.ok) {
-      const d = await evRes.json();
-      const events = d.events || [];
-      if (events.length) {
-        localStorage.setItem('kubepilot_opened_alert_id', String(events[0].id));
-      }
-    }
-    dom.alertBadge.textContent = '0';
   } catch (error) {
     toast(error.message || 'Could not open alerts', 'err');
   }
 }
+
+function investigateAlert(event) {
+  closeAlerts();
+  newChat();
+  const target = `${event.namespace}/${event.pod}`;
+  const container = event.container ? ` (container ${event.container})` : '';
+  const prompt = `Investigate ${target}${container}: it reports ${event.reason || 'an unhealthy state'} `
+    + 'with restarts. Explain the root cause using events and logs.';
+  setTimeout(() => sendMessage(prompt), 60);
+}
+
+async function muteAlert(event) {
+  try {
+    const response = await fetch('/api/watcher/mute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        namespace: event.namespace,
+        pod: event.pod,
+        reason: event.reason,
+        hours: 4,
+      }),
+    });
+    if (!response.ok) throw new Error('Mute failed');
+    toast(`Muted ${event.namespace}/${event.pod} for 4 hours`);
+    await loadAlerts();
+  } catch (error) {
+    toast(error.message || 'Could not mute this alert', 'err');
+  }
+}
+
+async function unmuteAlert(event) {
+  try {
+    const query = `namespace=${encodeURIComponent(event.namespace)}&pod=${encodeURIComponent(event.pod)}`;
+    const response = await fetch(`/api/watcher/mute?${query}`, { method: 'DELETE' });
+    if (!response.ok) throw new Error('Unmute failed');
+    toast(`Unmuted ${event.namespace}/${event.pod}`);
+    await loadAlerts();
+  } catch (error) {
+    toast(error.message || 'Could not unmute this alert', 'err');
+  }
+}
+
+async function runDigestNow() {
+  dom.alertsDigest.disabled = true;
+  dom.alertsDigest.textContent = 'Building digest…';
+  try {
+    const response = await fetch('/api/digest/run', { method: 'POST' });
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || 'Digest failed');
+    toast('Cluster digest added to the “Cluster digest” chat');
+    refreshConversations();
+  } catch (error) {
+    toast(error.message || 'Could not build the digest', 'err');
+  } finally {
+    dom.alertsDigest.disabled = false;
+    dom.alertsDigest.textContent = 'Run digest now';
+  }
+}
+
+/* ------------------------------------------------------- settings wiring */
+
+dom.exportBtn.addEventListener('click', exportChat);
+dom.exportHtmlBtn.addEventListener('click', exportChatHtml);
+dom.alertsClose.addEventListener('click', closeAlerts);
+dom.alertsScrim.addEventListener('click', closeAlerts);
+dom.alertsOpenChat.addEventListener('click', openAlertsChat);
+dom.alertsDigest.addEventListener('click', runDigestNow);
+dom.archiveToggle.addEventListener('click', openArchive);
+dom.archiveDrawerClose.addEventListener('click', closeArchive);
+dom.archiveScrim.addEventListener('click', closeArchive);
+
+let archiveSearchTimer = null;
+dom.archiveSearch.addEventListener('input', () => {
+  clearTimeout(archiveSearchTimer);
+  archiveSearchTimer = setTimeout(() => loadArchive(dom.archiveSearch.value.trim()), 320);
+});
+
+dom.modelSelect.addEventListener('change', () => {
+  savePref('model', dom.modelSelect.value);
+  toast(`Model: ${dom.modelSelect.value}`);
+});
+
+dom.scopeSelect.addEventListener('change', () => {
+  savePref('namespace', dom.scopeSelect.value);
+  updateScopeMeta();
+  toast(dom.scopeSelect.value
+    ? `Answers will default to namespace “${dom.scopeSelect.value}”`
+    : 'Answers will consider all namespaces');
+});
+
+dom.voiceSettingsBtn.addEventListener('click', (event) => {
+  event.stopPropagation();
+  toggleVoicePop();
+});
+dom.voicePopClose.addEventListener('click', () => toggleVoicePop(false));
+
+dom.voiceSelect.addEventListener('change', () => {
+  savePref('voiceId', dom.voiceSelect.value);
+});
+
+dom.voiceSpeed.addEventListener('input', () => {
+  const speed = Number(dom.voiceSpeed.value) || 1;
+  prefs.speed = speed;
+  localStorage.setItem('kubepilot_speed', String(speed));
+  dom.voiceSpeedValue.textContent = `${speed.toFixed(2).replace(/\.?0+$/, '')}×`;
+});
+
+dom.voiceStream.addEventListener('change', () => {
+  prefs.streamSpeech = dom.voiceStream.checked;
+  localStorage.setItem('kubepilot_streamSpeech', prefs.streamSpeech ? '1' : '0');
+});
+
+document.addEventListener('click', (event) => {
+  if (dom.voicePop.hidden) return;
+  if (dom.voicePop.contains(event.target) || dom.voiceSettingsBtn.contains(event.target)) return;
+  toggleVoicePop(false);
+});
 
 /* -------------------------------------------------------------------- boot */
 
 autoGrow();
 ensureStream();
 refreshConversations();
+refreshArchiveCount();
 loadHealth();
+loadModels();
+loadScope();
 setInterval(loadHealth, 45000);
 pollWatcherAlerts();
 setInterval(pollWatcherAlerts, 30000);

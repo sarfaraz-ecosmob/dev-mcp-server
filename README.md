@@ -94,6 +94,8 @@ All should return `yes`. For production clusters, use a dedicated namespace-scop
 | `MCP_PORT` | `8080` | Port to listen on when `MCP_TRANSPORT=sse`. |
 | `PROMETHEUS_URL` | _(empty)_ | Prometheus base URL, e.g. `http://127.0.0.1:9090`. Leave unset to disable Prometheus tools. |
 | `PROMETHEUS_TIMEOUT` | `10` | Request timeout in seconds for Prometheus queries. |
+| `MCP_ENABLE_POD_EXEC` | `true` | Set to `false` to remove pod exec entirely (it then returns a disabled error). |
+| `MCP_EXEC_MAX_OUTPUT_CHARS` | `4000` | Per-stream cap on `exec_in_pod` stdout/stderr before truncation. |
 | `LOG_LEVEL` | `INFO` | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`. Logs go to stderr. |
 
 The server does **not** auto-load `.env` files. Pass variables through your shell or MCP client config (see examples below).
@@ -464,6 +466,7 @@ Edit `~/.continue/config.json`:
 | `list_nodes` | `verbose=false` | List all nodes with roles, readiness, taints, and k8s version. Set `verbose=true` for capacity and addresses. |
 | `list_pods` | `namespace`, `phase=""` | List all pods in a namespace. Filter by phase: `Running`, `Pending`, `Failed`, `Succeeded`, `Unknown`. |
 | `list_services` | `namespace` | List services with type, ports, cluster IP, and selectors. |
+| `get_service_endpoints` | `namespace`, `service_name=""` | Trace a Service to its pods: selector matches, ready/not-ready endpoint IPs, port mapping, and the likely cause of missing endpoints. Leave `service_name` empty to check every Service in the namespace (unhealthy ones only). |
 | `list_config_maps` | `namespace` | List ConfigMaps with key names (values omitted for security). |
 
 ### Diagnostics
@@ -477,6 +480,7 @@ Edit `~/.continue/config.json`:
 | `get_pod_diagnostics` | `namespace`, `pod_name`, `tail_lines=100` | Pod status, container states, recent events, and logs (up to 200 lines). |
 | `get_crashlooping_pods` | `namespace=""` | All crash-looping containers (restarts ≥ 5 or CrashLoopBackOff). Leave namespace empty for cluster-wide scan. |
 | `get_pending_pods` | `namespace=""` | All Pending pods with scheduling failure reasons. Leave namespace empty for cluster-wide scan. |
+| `exec_in_pod` | `namespace`, `pod_name`, `command`, `container=""`, `timeout_seconds=20` | **Executes** one read-only diagnostic command inside a running container, with no shell. Only an allowlist of inspection binaries is permitted; output is truncated. Approval-gated clients must confirm it first. |
 
 ### Workloads
 
@@ -484,6 +488,7 @@ Edit `~/.continue/config.json`:
 |------|-----------|-------------|
 | `get_deployment_status` | `namespace`, `deployment_name` | Deployment health and ReplicaSet revision history. |
 | `get_workload_status` | `namespace` | Replica health for Deployments, StatefulSets, DaemonSets, Jobs, and CronJobs. |
+| `restart_deployment` | `namespace`, `deployment_name`, `reason=""` | **Mutating.** Rolling restart (same as `kubectl rollout restart`) by stamping the pod template. Approval-gated clients must confirm it first. |
 
 ### Resources
 
@@ -521,7 +526,12 @@ Query Prometheus: rate(http_requests_total[5m])
 
 ## Security Notes
 
-- All tools are **read-only**. The server has no restart, rollback, exec, or remediation capability.
+- **19 of the 22 tools are read-only.** Three can act on the cluster:
+  - `restart_deployment` patches the Deployment's pod template (a rolling restart).
+  - `exec_in_pod` runs a command inside a live container.
+  - Both are matched by the bundled web UI's `MUTATING_TOOL_REGEX`, so that client pauses and asks the user before running them.
+- **`exec_in_pod` safety:** no shell is involved, so `;`, `|`, `>`, `$` are inert arguments. Only an allowlist of read-only binaries is accepted (`cat`, `tail`, `grep`, `env`, `ps`, `df`, `ss`, `netstat`, `curl`/`wget` GET only, `dig`, `nslookup`, `ip ... show` …). `curl`/`wget` upload/output flags and `ip` mutation subcommands are rejected, newlines are rejected, and output is truncated. Set `MCP_ENABLE_POD_EXEC=false` to disable it entirely.
+- Other MCP clients have no approval gate of their own: the allowlist and `MCP_ENABLE_POD_EXEC` are the only in-process guards. Restrict RBAC accordingly (`pods/exec` and `deployments/patch` are separate permissions) and keep `restart_deployment` off production contexts you do not want touched.
 - **SSE mode exposes Kubernetes access over the network.** Restrict the port with a firewall to trusted IPs, or put it behind an authenticating reverse proxy (nginx + TLS + basic auth / OAuth).
 - Pod logs may contain passwords, tokens, or personal data. Add log redaction before sending production logs to an AI model.
 - Restrict Kubernetes RBAC to the required namespaces and resources. Do not use `cluster-admin`.

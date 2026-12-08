@@ -1,12 +1,16 @@
 import logging
 import os
 import re
+import shlex
 import sys
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
 from kubernetes import client, config
 from kubernetes.client.exceptions import ApiException
+from kubernetes.stream import stream as pod_stream
 from mcp.server.fastmcp import FastMCP
 
 logging.basicConfig(
@@ -24,6 +28,28 @@ mcp = FastMCP("self-healing-devops", host=_host, port=_port)
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
 PROMETHEUS_TIMEOUT = int(os.getenv("PROMETHEUS_TIMEOUT", "10"))
 DNS_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
+
+# Pod exec is powerful even when restricted, so it can be switched off entirely.
+EXEC_ENABLED = os.getenv("MCP_ENABLE_POD_EXEC", "true").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+# Only read-only inspection binaries may run; there is no shell, so operators
+# such as ; | > $ are inert arguments rather than chaining.
+EXEC_ALLOWED_COMMANDS = {
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "ls", "stat", "file",
+    "env", "printenv", "ps", "df", "du", "free", "uptime", "hostname",
+    "uname", "id", "whoami", "date", "nslookup", "dig", "host", "getent",
+    "ss", "netstat", "ping", "curl", "wget", "openssl", "ip", "route",
+    "ifconfig", "lsblk", "lsof", "wc", "sort", "uniq", "tr",
+}
+# Flags that would turn a read-only client into a writer or file extractor.
+EXEC_BLOCKED_CURL_FLAGS = {
+    "-o", "--output", "-O", "--remote-name", "-d", "--data", "--data-raw",
+    "--data-binary", "--data-urlencode", "-X", "--request", "-T",
+    "--upload-file", "-F", "--form", "--post-data", "--post-file",
+    "--output-document",
+}
+EXEC_MAX_OUTPUT_CHARS = int(os.getenv("MCP_EXEC_MAX_OUTPUT_CHARS", "4000"))
 
 
 def validate_name(value: str, field: str) -> str:
@@ -61,6 +87,9 @@ def list_unhealthy_pods(namespace: str) -> dict[str, Any]:
             if item.state and item.state.waiting and item.state.waiting.reason:
                 reasons.append(f"{item.name}: {item.state.waiting.reason}")
         phase = pod.status.phase or "Unknown"
+        # Succeeded is a terminal, healthy state for Job/CronJob pods.
+        if phase == "Succeeded":
+            continue
         ready = bool(statuses) and all(item.ready for item in statuses)
         if phase != "Running" or not ready:
             unhealthy.append({
@@ -86,8 +115,22 @@ def get_pod_diagnostics(namespace: str, pod_name: str, tail_lines: int = 100) ->
 
     pod = core_api.read_namespaced_pod(name=pod_name, namespace=namespace)
     containers = []
-    for spec in pod.spec.containers:
-        status = next((x for x in (pod.status.container_statuses or []) if x.name == spec.name), None)
+    # Init and ephemeral containers are frequent failure sources (missing config,
+    # failed migrations), so report their states and logs too.
+    specs = [
+        (spec, "container", pod.status.container_statuses or [])
+        for spec in pod.spec.containers
+    ]
+    specs += [
+        (spec, "init_container", pod.status.init_container_statuses or [])
+        for spec in (pod.spec.init_containers or [])
+    ]
+    specs += [
+        (spec, "ephemeral_container", pod.status.ephemeral_container_statuses or [])
+        for spec in (pod.spec.ephemeral_containers or [])
+    ]
+    for spec, container_type, statuses in specs:
+        status = next((x for x in statuses if x.name == spec.name), None)
         current_state = None
         previous_state = None
         restart_count = 0
@@ -137,7 +180,8 @@ def get_pod_diagnostics(namespace: str, pod_name: str, tail_lines: int = 100) ->
         except ApiException as exc:
             logs = f"Log retrieval failed: HTTP {exc.status}"
         containers.append({
-            "name": spec.name, "ready": ready, "restart_count": restart_count,
+            "name": spec.name, "type": container_type,
+            "ready": ready, "restart_count": restart_count,
             "current_state": current_state, "previous_state": previous_state,
             "recent_logs": logs,
         })
@@ -214,13 +258,18 @@ def query_prometheus(promql: str) -> dict[str, Any]:
         return {"error": "PROMETHEUS_URL is not configured"}
     if not promql or len(promql) > 2000:
         raise ValueError("PromQL must contain 1 to 2000 characters")
-    response = requests.get(
-        f"{PROMETHEUS_URL}/api/v1/query",
-        params={"query": promql},
-        timeout=PROMETHEUS_TIMEOUT,
-    )
-    response.raise_for_status()
-    payload = response.json()
+    try:
+        response = requests.get(
+            f"{PROMETHEUS_URL}/api/v1/query",
+            params={"query": promql},
+            timeout=PROMETHEUS_TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as exc:
+        return {"error": f"Prometheus request failed: {exc}"}
+    except ValueError:
+        return {"error": "Prometheus returned a non-JSON response"}
     if payload.get("status") != "success":
         return {"error": "Prometheus query was unsuccessful", "details": payload.get("error", "Unknown error")}
     results = payload.get("data", {}).get("result", [])
@@ -363,7 +412,9 @@ def list_recent_events(namespace: str, warning_only: bool = False, limit: int = 
     validate_name(namespace, "namespace")
     if not 1 <= limit <= 200:
         raise ValueError("limit must be between 1 and 200")
-    kwargs: dict[str, Any] = {"namespace": namespace, "limit": limit}
+    # The API returns events in storage order, not by recency, so read a wider
+    # window and keep only the newest `limit` after sorting.
+    kwargs: dict[str, Any] = {"namespace": namespace, "limit": max(limit, 500)}
     if warning_only:
         kwargs["field_selector"] = "type=Warning"
     event_list = core_api.list_namespaced_event(**kwargs)
@@ -380,6 +431,7 @@ def list_recent_events(namespace: str, warning_only: bool = False, limit: int = 
             "source": e.source.component if e.source else None,
         })
     events.sort(key=lambda x: x["last_timestamp"], reverse=True)
+    events = events[:limit]
     return {
         "namespace": namespace,
         "warning_only": warning_only,
@@ -430,7 +482,9 @@ def list_pods(namespace: str, phase: str = "", verbose: bool = False) -> dict[st
     validate_name(namespace, "namespace")
     valid_phases = {"Running", "Pending", "Failed", "Succeeded", "Unknown", ""}
     if phase not in valid_phases:
-        raise ValueError(f"phase must be one of: {', '.join(sorted(valid_phases) or ['(empty)'])}")
+        raise ValueError(
+            "phase must be one of: Running, Pending, Failed, Succeeded, Unknown, or empty"
+        )
 
     kwargs: dict[str, Any] = {"namespace": namespace, "limit": 500}
     if phase:
@@ -534,7 +588,7 @@ def cluster_health_summary() -> dict[str, Any]:
     # Cluster-wide warning events (sample, newest 20)
     try:
         warn_events = core_api.list_event_for_all_namespaces(
-            field_selector="type=Warning", limit=20
+            field_selector="type=Warning", limit=200
         )
         warnings = [{
             "namespace": e.metadata.namespace,
@@ -545,6 +599,7 @@ def cluster_health_summary() -> dict[str, Any]:
             "last_timestamp": str(e.last_timestamp or e.event_time or ""),
         } for e in warn_events.items]
         warnings.sort(key=lambda x: x["last_timestamp"], reverse=True)
+        warnings = warnings[:20]
     except ApiException:
         warnings = []
 
@@ -668,7 +723,8 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
             for cs in statuses
             if cs.state and cs.state.waiting and cs.state.waiting.reason
         ]
-        if phase not in ("Running", "Succeeded") or not ready:
+        # Completed (Succeeded) Job pods are healthy even though nothing is ready.
+        if phase != "Succeeded" and (phase != "Running" or not ready):
             unhealthy_pods.append({
                 "pod": pod.metadata.name,
                 "phase": phase,
@@ -759,7 +815,7 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
     # Warning events
     try:
         event_list = core_api.list_namespaced_event(
-            namespace=namespace, field_selector="type=Warning", limit=30
+            namespace=namespace, field_selector="type=Warning", limit=200
         )
         warning_events = [{
             "object": f"{e.involved_object.kind}/{e.involved_object.name}",
@@ -769,6 +825,7 @@ def diagnose_namespace(namespace: str) -> dict[str, Any]:
             "last_timestamp": str(e.last_timestamp or e.event_time or ""),
         } for e in event_list.items]
         warning_events.sort(key=lambda x: x["last_timestamp"], reverse=True)
+        warning_events = warning_events[:30]
     except ApiException:
         warning_events = []
 
@@ -809,7 +866,7 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "ready": ready_r,
             "updated": d.status.updated_replicas or 0,
             "available": d.status.available_replicas or 0,
-            "healthy": ready_r == desired and desired > 0,
+            "healthy": ready_r == desired,
             "creation_timestamp": str(d.metadata.creation_timestamp or ""),
             "conditions": [
                 {"type": c.type, "status": c.status, "reason": c.reason, "message": c.message}
@@ -827,7 +884,7 @@ def get_workload_status(namespace: str) -> dict[str, Any]:
             "ready": ready_r,
             "current_revision": s.status.current_revision,
             "update_revision": s.status.update_revision,
-            "healthy": ready_r == desired and desired > 0,
+            "healthy": ready_r == desired,
             "creation_timestamp": str(s.metadata.creation_timestamp or ""),
         })
 
@@ -1044,6 +1101,319 @@ def get_pending_pods(namespace: str = "") -> dict[str, Any]:
         "scope": namespace or "cluster-wide",
         "pending_count": len(result),
         "pods": result,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Service -> endpoint tracing (read-only)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_service_endpoints(namespace: str, service_name: str = "") -> dict[str, Any]:
+    """
+    Trace Services to the pods behind them: selector matches, ready and
+    not-ready endpoint addresses, and port mappings. Pass service_name for one
+    Service; leave it empty to check every Service in the namespace (only the
+    unhealthy ones are returned in that mode).
+    Flags the usual causes of connection failures: a selector matching no pods,
+    pods that are not Ready, or a Service whose endpoints are missing entirely.
+    """
+    validate_name(namespace, "namespace")
+    if service_name:
+        validate_name(service_name, "service name")
+        services = [core_api.read_namespaced_service(name=service_name, namespace=namespace)]
+    else:
+        services = core_api.list_namespaced_service(namespace=namespace).items
+
+    pods = core_api.list_namespaced_pod(namespace=namespace, limit=500).items
+    result = []
+    for svc in services:
+        selector = svc.spec.selector or {}
+        matching_pods = [
+            pod for pod in pods
+            if selector
+            and all((pod.metadata.labels or {}).get(k) == v for k, v in selector.items())
+        ]
+        ready_pods = []
+        for pod in matching_pods:
+            statuses = pod.status.container_statuses or []
+            if pod.status.phase == "Running" and statuses and all(cs.ready for cs in statuses):
+                ready_pods.append(pod.metadata.name)
+
+        ready_endpoints = []
+        not_ready_endpoints = []
+        try:
+            endpoint_sets = core_api.read_namespaced_endpoints(
+                name=svc.metadata.name, namespace=namespace
+            )
+            for subset in endpoint_sets.subsets or []:
+                for addr in subset.addresses or []:
+                    ready_endpoints.append({
+                        "ip": addr.ip,
+                        "pod": addr.target_ref.name if addr.target_ref else None,
+                    })
+                for addr in subset.not_ready_addresses or []:
+                    not_ready_endpoints.append({
+                        "ip": addr.ip,
+                        "pod": addr.target_ref.name if addr.target_ref else None,
+                    })
+        except ApiException:
+            # Endpoints may be absent on very new clusters; report what we know.
+            pass
+
+        ports = [
+            {
+                "port": p.port,
+                "protocol": p.protocol,
+                "target_port": str(p.target_port),
+                "node_port": p.node_port,
+            }
+            for p in (svc.spec.ports or [])
+        ]
+
+        if svc.spec.type == "ExternalName":
+            likely_cause = (
+                "ExternalName Service: it resolves through DNS and has no pods or "
+                "endpoints; failures come from DNS or the external target."
+            )
+        elif not selector:
+            likely_cause = None if ready_endpoints else (
+                "Service has no selector and no manually managed endpoints, so no "
+                "traffic can reach a backend."
+            )
+        elif not matching_pods:
+            likely_cause = (
+                f"Selector {selector} matches no pods in {namespace}: traffic has "
+                "nowhere to go. Check for a namespace or label mismatch."
+            )
+        elif not ready_endpoints:
+            likely_cause = (
+                "Pods match the selector but none are Ready, so the Service has no "
+                "ready endpoints."
+                if not ready_pods else
+                "Pods are Ready but the Service has no endpoints: check targetPort "
+                "and publishedNotReadyAddresses/readiness gates."
+            )
+        else:
+            likely_cause = None
+
+        result.append({
+            "service": svc.metadata.name,
+            "type": svc.spec.type,
+            "cluster_ip": svc.spec.cluster_ip,
+            "external_name": svc.spec.external_name,
+            "selector": selector,
+            "ports": ports,
+            "matching_pods": [pod.metadata.name for pod in matching_pods],
+            "ready_pods": ready_pods,
+            "ready_endpoint_count": len(ready_endpoints),
+            "not_ready_endpoint_count": len(not_ready_endpoints),
+            "ready_endpoints": ready_endpoints[:50],
+            "not_ready_endpoints": not_ready_endpoints[:50],
+            "healthy": bool(ready_endpoints) or svc.spec.type == "ExternalName",
+            "likely_cause": likely_cause,
+        })
+
+    unhealthy = [entry for entry in result if not entry["healthy"]]
+    return {
+        "namespace": namespace,
+        "service_count": len(result),
+        "unhealthy_count": len(unhealthy),
+        "checked": service_name or "all services in namespace",
+        "services": result if service_name else unhealthy,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Approved mutation: rolling restart of a Deployment
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def restart_deployment(namespace: str, deployment_name: str, reason: str = "") -> dict[str, Any]:
+    """
+    Trigger a rolling restart of a Deployment by stamping the pod template, the
+    same effect as `kubectl rollout restart`. Pods are replaced gradually using
+    the Deployment's existing rollout strategy, so the Service keeps serving.
+    This CHANGES the cluster: MCP clients that support approval must confirm it
+    before it runs. Use it only after the diagnosis points at stale pods.
+    """
+    validate_name(namespace, "namespace")
+    validate_name(deployment_name, "deployment name")
+    reason = (reason or "").strip()
+    if len(reason) > 200:
+        raise ValueError("reason must be 200 characters or fewer")
+
+    restarted_at = datetime.now(timezone.utc).isoformat()
+    annotations = {"kubectl.kubernetes.io/restartedAt": restarted_at}
+    if reason:
+        annotations["kubernetes-mcp-server/restart-reason"] = reason
+    try:
+        apps_api.patch_namespaced_deployment(
+            name=deployment_name,
+            namespace=namespace,
+            body={"spec": {"template": {"metadata": {"annotations": annotations}}}},
+        )
+    except ApiException as exc:
+        return {"namespace": namespace, "deployment": deployment_name, "restarted": False,
+                "error": f"Restart failed: HTTP {exc.status} {exc.reason}"}
+
+    deployment = apps_api.read_namespaced_deployment(name=deployment_name, namespace=namespace)
+    status = deployment.status
+    return {
+        "namespace": namespace,
+        "deployment": deployment_name,
+        "restarted": True,
+        "restarted_at": restarted_at,
+        "reason": reason or None,
+        "generation": deployment.metadata.generation,
+        "observed_generation": status.observed_generation,
+        "desired_replicas": deployment.spec.replicas,
+        "ready_replicas": status.ready_replicas or 0,
+        "available_replicas": status.available_replicas or 0,
+        "message": (
+            f"Rollout started for {namespace}/{deployment_name}; new pods roll out "
+            "gradually. Watch ready_replicas to confirm it settles."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guarded pod exec (read-only commands, no shell)
+# ---------------------------------------------------------------------------
+
+def _validate_exec_command(command: str) -> list[str]:
+    """Parse one command and reject anything outside the safe diagnostic set."""
+    if not command or not command.strip():
+        raise ValueError("command must not be empty")
+    if len(command) > 500:
+        raise ValueError("command must be 500 characters or fewer")
+    if "\n" in command or "\r" in command:
+        raise ValueError("only one command per call; newlines are not supported")
+    try:
+        args = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse command: {exc}") from exc
+    if not args:
+        raise ValueError("command must not be empty")
+
+    binary = os.path.basename(args[0])
+    if binary not in EXEC_ALLOWED_COMMANDS:
+        raise ValueError(
+            f"{binary!r} is not an allowed diagnostic command. Allowed: "
+            f"{', '.join(sorted(EXEC_ALLOWED_COMMANDS))}"
+        )
+    if len(args) > 12:
+        raise ValueError("command has too many arguments (max 12)")
+
+    if binary in {"curl", "wget"}:
+        for arg in args[1:]:
+            if arg.split("=", 1)[0] in EXEC_BLOCKED_CURL_FLAGS:
+                raise ValueError(
+                    f"{arg} is blocked: HTTP clients may only fetch (GET/HEAD), "
+                    "not upload, write files, or change methods"
+                )
+    if binary == "openssl":
+        if any(arg in {"-out", "-keyout", "-CAfile"} for arg in args[1:]):
+            raise ValueError("openssl may only be used for connection checks (no -out/-keyout)")
+    if binary == "ip":
+        subcommands = [arg for arg in args[1:] if not arg.startswith("-")]
+        allowed = {"addr", "a", "address", "route", "r", "neigh", "n", "neighbor", "link", "l"}
+        if not subcommands or subcommands[0] not in allowed:
+            raise ValueError(
+                f"ip subcommand must be one of: {', '.join(sorted(allowed))} (read-only views)"
+            )
+        if any(arg in {"set", "add", "del", "delete", "flush", "change", "replace", "append"}
+               for arg in args[1:]):
+            raise ValueError("ip changes are blocked; only show/list views are allowed")
+    return args
+
+
+@mcp.tool()
+def exec_in_pod(
+    namespace: str,
+    pod_name: str,
+    command: str,
+    container: str = "",
+    timeout_seconds: int = 20,
+) -> dict[str, Any]:
+    """
+    Run ONE read-only diagnostic command inside a running container, without a
+    shell. Only inspection binaries are allowed (cat, tail, grep, env, ps, df,
+    ss, netstat, curl/wget GET, dig, nslookup, ip ...); anything else is refused,
+    and output is truncated. Use it to check in-container DNS, environment,
+    config files, listening ports or outbound connectivity.
+    This EXECUTES inside a live pod: approval-gated clients must confirm it first.
+    """
+    if not EXEC_ENABLED:
+        return {"error": "pod exec is disabled (MCP_ENABLE_POD_EXEC=false)"}
+    validate_name(namespace, "namespace")
+    validate_name(pod_name, "pod name")
+    if not 1 <= timeout_seconds <= 60:
+        raise ValueError("timeout_seconds must be between 1 and 60")
+
+    args = _validate_exec_command(command)
+    pod = core_api.read_namespaced_pod(name=pod_name, namespace=namespace)
+    if pod.status.phase != "Running":
+        raise ValueError(f"Pod {pod_name} is {pod.status.phase}; exec needs a Running pod")
+    container_names = [spec.name for spec in pod.spec.containers]
+    if container:
+        if container not in container_names:
+            raise ValueError(f"container must be one of: {', '.join(container_names)}")
+    else:
+        container = container_names[0]
+
+    try:
+        response = pod_stream(
+            core_api.connect_get_namespaced_pod_exec,
+            pod_name,
+            namespace,
+            container=container,
+            command=args,
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+            _preload_content=False,
+        )
+    except ApiException as exc:
+        return {"namespace": namespace, "pod": pod_name, "command": " ".join(args),
+                "error": f"Could not open exec session: HTTP {exc.status} {exc.reason}"}
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    timed_out = False
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while response.is_open():
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            response.update(timeout=1)
+            if response.peek_stdout():
+                stdout_parts.append(response.read_stdout())
+            if response.peek_stderr():
+                stderr_parts.append(response.read_stderr())
+    except Exception as exc:  # websocket/SPDY errors surface as many types
+        return {"namespace": namespace, "pod": pod_name, "container": container,
+                "command": " ".join(args), "error": f"exec session failed: {exc}"}
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    stdout = "".join(stdout_parts)
+    stderr = "".join(stderr_parts)
+    return {
+        "namespace": namespace,
+        "pod": pod_name,
+        "container": container,
+        "command": " ".join(args),
+        "stdout": stdout[:EXEC_MAX_OUTPUT_CHARS],
+        "stderr": stderr[:EXEC_MAX_OUTPUT_CHARS],
+        "stdout_truncated": len(stdout) > EXEC_MAX_OUTPUT_CHARS,
+        "stderr_truncated": len(stderr) > EXEC_MAX_OUTPUT_CHARS,
+        "timed_out": timed_out,
     }
 
 

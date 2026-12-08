@@ -47,6 +47,18 @@
       <div class="history-empty" id="history-empty">No conversations yet.<br />Your chats are saved locally.</div>
     </nav>
 
+    <!-- Archive navigation -->
+    <div class="archive-label">
+      <button class="archive-toggle" id="archive-toggle" title="View archived chats">
+        <svg viewBox="0 0 24 24" width="13" height="13" style="flex-shrink:0">
+          <path d="M3 4h18v4H3zM5 8v12h14V8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          <path d="M10 12h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <span>Archive</span>
+        <span class="archive-count" id="archive-count"></span>
+      </button>
+    </div>
+
     <div class="sidebar-footer">
       <button class="status-chip" id="mcp-status" title="Kubernetes MCP server">
         <span class="dot off" id="mcp-dot"></span>
@@ -71,6 +83,22 @@
         <p id="chat-sub">Live Kubernetes answers from your local MCP server</p>
       </div>
       <div class="topbar-actions">
+        <label class="select-chip" id="scope-wrap" title="Namespace scope for new questions">
+          <span class="select-label">NS</span>
+          <select id="scope-select" aria-label="Namespace scope">
+            <option value="">all</option>
+          </select>
+        </label>
+        <label class="select-chip" id="model-wrap" title="Model used for new answers">
+          <span class="select-label">Model</span>
+          <select id="model-select" aria-label="Model"></select>
+        </label>
+        <button class="icon-btn export-btn" id="export-btn" title="Export this chat as Markdown" aria-label="Export chat">
+          <svg viewBox="0 0 24 24" width="17" height="17"><path d="M12 4v10m0 0l-4-4m4 4l4-4M5 18h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="icon-btn export-html-btn" id="export-html-btn" title="Export as HTML" aria-label="Export chat as HTML" style="display:none">
+          <svg viewBox="0 0 24 24" width="17" height="17"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 2v6h6M9 13l-2 2 2 2M15 13l2 2-2 2M11 17l2-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <button class="ghost-btn" id="alerts-btn" title="Watcher alerts">
           <svg viewBox="0 0 24 24" width="15" height="15"><path d="M12 3l9 16H3L12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 9v4M12 16h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <span>Alerts</span>
@@ -127,6 +155,12 @@
       <form class="composer" id="composer">
         <textarea id="input" rows="1" placeholder="Ask about pods, nodes, deployments, events…" autocomplete="off" spellcheck="false"></textarea>
         <div class="composer-side">
+          <button type="button" class="icon-btn voice-settings-btn" id="voice-settings-btn" title="Voice settings" aria-label="Voice settings" hidden>
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="17" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="14" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          </button>
+          <button type="button" class="mic-btn" id="mic" title="Ask by voice" aria-label="Start voice input" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 4a3 3 0 013 3v5a3 3 0 01-6 0V7a3 3 0 013-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M6 11v1a6 6 0 0012 0v-1M12 18v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
           <button type="submit" class="send-btn" id="send" title="Send (Enter)" aria-label="Send message">
             <svg viewBox="0 0 24 24" width="18" height="18"><path d="M5 12h13M12 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
@@ -138,6 +172,30 @@
         <span id="meta-model">gemma:2b</span>
         <span class="meta-sep">·</span>
         <span id="meta-conn">connecting…</span>
+        <span class="meta-sep" id="meta-scope-sep" hidden>·</span>
+        <span id="meta-scope" hidden></span>
+      </div>
+
+      <div class="voice-pop" id="voice-pop" hidden>
+        <div class="voice-pop-head">
+          <strong>Voice</strong>
+          <button class="icon-btn" id="voice-pop-close" aria-label="Close voice settings">
+            <svg viewBox="0 0 24 24" width="14" height="14"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <label class="voice-row">
+          <span>Voice</span>
+          <select id="voice-select"></select>
+        </label>
+        <label class="voice-row">
+          <span>Speed <b id="voice-speed-value">1.0×</b></span>
+          <input type="range" id="voice-speed" min="0.7" max="1.2" step="0.05" value="1" />
+        </label>
+        <label class="voice-check">
+          <input type="checkbox" id="voice-stream" />
+          <span>Speak answers aloud while they stream</span>
+        </label>
+        <p class="voice-hint">Used by the speaker button and streaming speech.</p>
       </div>
     </footer>
   </main>
@@ -157,7 +215,43 @@
   <div class="drawer-body" id="tools-list"></div>
 </aside>
 
+<div class="drawer-scrim" id="alerts-scrim" hidden></div>
+<aside class="drawer alerts-drawer" id="alerts-drawer" hidden aria-label="Watcher alerts">
+  <header class="drawer-head">
+    <div>
+      <h2>Watcher alerts</h2>
+      <p id="alerts-sub">Loading alerts…</p>
+    </div>
+    <button class="icon-btn" id="alerts-close" aria-label="Close alerts">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+  </header>
+  <div class="drawer-body" id="alerts-list"></div>
+  <footer class="drawer-foot">
+    <button class="ghost-btn" id="alerts-open-chat">Open alerts chat</button>
+    <button class="ghost-btn" id="alerts-digest">Run digest now</button>
+  </footer>
+</aside>
+
 <div class="toasts" id="toasts"></div>
 <script src="/static/app.js"></script>
+
+<!-- Archive drawer -->
+<div class="drawer-scrim" id="archive-scrim" hidden></div>
+<aside class="drawer archive-drawer" id="archive-drawer" hidden aria-label="Archived chats">
+  <header class="drawer-head">
+    <div>
+      <h2>📦 Archived chats</h2>
+      <p id="archive-drawer-sub">Conversations older than 15 days</p>
+    </div>
+    <button class="icon-btn" id="archive-drawer-close" aria-label="Close archive">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+  </header>
+  <div class="archive-search-wrap">
+    <input type="search" id="archive-search" placeholder="Search archived chats…" autocomplete="off" />
+  </div>
+  <div class="drawer-body" id="archive-list"></div>
+</aside>
 </body>
 </html>

@@ -225,6 +225,13 @@ async def openrouter_stream(
     )
 
 
+def configured_models() -> list[str]:
+    """Models the UI can offer without contacting the provider."""
+    if config.LLM_PROVIDER == "openrouter":
+        return _openrouter_candidates(None)
+    return [config.OLLAMA_MODEL]
+
+
 def active_model() -> str:
     if config.LLM_PROVIDER == "openrouter":
         return config.OPENROUTER_MODEL

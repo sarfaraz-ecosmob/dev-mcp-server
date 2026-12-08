@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any, AsyncIterator
 
-from . import config, llm, mcp_client
+from . import config, confirmations, llm, mcp_client
 
 TOOL_MARKER = re.compile(r"tool\s*:\s*", re.IGNORECASE)
 ANSWER_MARKER = re.compile(r"answer\s*:\s*", re.IGNORECASE)
@@ -61,7 +61,32 @@ def _compact_signature(tool: dict[str, Any]) -> str:
     return f"- {tool['name']}({', '.join(parts)}) — {description}"
 
 
-def build_system_prompt(tools: list[dict[str, Any]]) -> str:
+MUTATING_RE = re.compile(config.MUTATING_TOOL_REGEX, re.IGNORECASE)
+
+
+def is_mutating(name: str) -> bool:
+    """True for tools that change cluster state and need explicit approval."""
+    return bool(MUTATING_RE.search(name or ""))
+
+
+def scope_block(scope: dict[str, Any] | None) -> str:
+    """Describe the namespace/context the user has selected in the UI."""
+    if not scope:
+        return ""
+    namespace = (scope.get("namespace") or "").strip()
+    context = (scope.get("context") or "").strip()
+    parts = []
+    if namespace:
+        parts.append(
+            f'The user has selected the namespace "{namespace}" in the UI. Use it '
+            "when their question does not name a namespace; do not ask again."
+        )
+    if context:
+        parts.append(f"The UI reports kubeconfig context \"{context}\".")
+    return ("\n".join(parts) + "\n") if parts else ""
+
+
+def build_system_prompt(tools: list[dict[str, Any]], scope: dict[str, Any] | None = None) -> str:
     if not tools:
         return (
             "You are KubePilot, a Kubernetes SRE assistant in a chat app.\n"
@@ -77,6 +102,8 @@ def build_system_prompt(tools: list[dict[str, Any]]) -> str:
     return (
         "You are KubePilot, a precise Kubernetes SRE assistant in a chat app.\n"
         "You inspect a LIVE Kubernetes cluster with these tools.\n"
+        + scope_block(scope)
+        +
         f"TOOLS\n{tool_block}\n\n"
         "Pick by intent:\n"
         "- namespaces → list_namespaces\n"
@@ -304,6 +331,8 @@ async def _run_agent_ollama(
     tools: list[dict[str, Any]],
     history: list[dict[str, str]],
     user_message: str,
+    model: str | None = None,
+    scope: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield UI events for one chat turn: status, token, reset, step, final."""
     # Chit-chat is answered directly; otherwise a 2B model will happily run
@@ -315,11 +344,12 @@ async def _run_agent_ollama(
         return
 
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": build_system_prompt(tools)},
+        {"role": "system", "content": build_system_prompt(tools, scope)},
         *history,
         {"role": "user", "content": user_message},
     ]
     tool_names = ", ".join(tool["name"] for tool in tools) or "none"
+    display_model = model or config.OLLAMA_MODEL
     trace: list[dict[str, Any]] = []
     step_id = 0
     final_text = ""
@@ -339,7 +369,7 @@ async def _run_agent_ollama(
             messages.append({"role": "user", "content": FORCE_ANSWER})
             yield {"type": "status", "text": "Summarizing what the tools returned…"}
         elif attempts == 1:
-            yield {"type": "status", "text": f"Thinking with {config.OLLAMA_MODEL}…"}
+            yield {"type": "status", "text": f"Thinking with {display_model}…"}
         else:
             yield {"type": "status", "text": "Reviewing tool output…"}
 
@@ -351,7 +381,7 @@ async def _run_agent_ollama(
         silent = False
         decided = False
 
-        async for delta in llm.chat_stream(messages):
+        async for delta in llm.chat_stream(messages, model=model):
             buffer += delta
             if not stream_round or silent:
                 continue
@@ -462,6 +492,31 @@ async def _run_agent_ollama(
             trace.append(step)
             yield {"type": "step", "step": dict(step)}
 
+            if is_mutating(name):
+                token = confirmations.GATE.new()
+                yield {"type": "confirm", "token": token, "step": dict(step)}
+                approved = await confirmations.GATE.wait(
+                    token, config.TOOL_APPROVAL_TIMEOUT
+                )
+                if not approved:
+                    step["status"] = "denied"
+                    step["ok"] = False
+                    step["result"] = (
+                        "Blocked: the user denied this mutating tool call."
+                    )
+                    yield {"type": "step", "step": dict(step)}
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"TOOL RESULT ({name}): not executed. The user "
+                                "denied it. Do not retry. Tell them the action was "
+                                "blocked. Reply with ANSWER:."
+                            ),
+                        }
+                    )
+                    continue
+
             started = time.time()
             outcome = await mcp_client.call_tool(session, name, args)
             tools_used += 1
@@ -569,6 +624,8 @@ async def _run_agent_native(
     tools: list[dict[str, Any]],
     history: list[dict[str, str]],
     user_message: str,
+    model: str | None = None,
+    scope: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Tool loop for providers with native function calling (OpenRouter)."""
     if is_smalltalk(user_message):
@@ -580,10 +637,11 @@ async def _run_agent_native(
     specs = openai_tool_specs(tools)
     by_name = {tool["name"]: tool for tool in tools}
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": NATIVE_SYSTEM_PROMPT},
+        {"role": "system", "content": NATIVE_SYSTEM_PROMPT + scope_block(scope)},
         *history,
         {"role": "user", "content": user_message},
     ]
+    display_model = model or llm.active_model()
     trace: list[dict[str, Any]] = []
     step_id = 0
     tools_used = 0
@@ -593,7 +651,7 @@ async def _run_agent_native(
     for round_no in range(config.MAX_TOOL_ROUNDS + 1):
         allow_tools = session is not None and specs and tools_used < config.MAX_TOOL_ROUNDS
         if round_no == 0:
-            yield {"type": "status", "text": f"Thinking with {llm.active_model()}…"}
+            yield {"type": "status", "text": f"Thinking with {display_model}…"}
         elif allow_tools:
             yield {"type": "status", "text": "Reviewing tool output…"}
         else:
@@ -602,7 +660,7 @@ async def _run_agent_native(
         text_parts: list[str] = []
         calls: list[dict[str, str]] = []
         async for event in llm.openrouter_stream(
-            messages, specs if allow_tools else None
+            messages, specs if allow_tools else None, model=model
         ):
             if event["type"] == "token":
                 text_parts.append(event["text"])
@@ -669,6 +727,32 @@ async def _run_agent_native(
             trace.append(step)
             yield {"type": "step", "step": dict(step)}
 
+            if is_mutating(name):
+                token = confirmations.GATE.new()
+                yield {"type": "confirm", "token": token, "step": dict(step)}
+                approved = await confirmations.GATE.wait(
+                    token, config.TOOL_APPROVAL_TIMEOUT
+                )
+                if not approved:
+                    step["status"] = "denied"
+                    step["ok"] = False
+                    step["result"] = (
+                        "Blocked: the user denied this mutating tool call."
+                    )
+                    yield {"type": "step", "step": dict(step)}
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": (
+                                "The user denied this action. It was not "
+                                "executed. Do not retry it. Tell the user it was "
+                                "blocked."
+                            ),
+                        }
+                    )
+                    continue
+
             if problem:
                 step["status"] = "error"
                 step["ok"] = False
@@ -720,8 +804,10 @@ async def run_agent(
     tools: list[dict[str, Any]],
     history: list[dict[str, str]],
     user_message: str,
+    model: str | None = None,
+    scope: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Dispatch to the provider-specific tool loop."""
     runner = _run_agent_native if config.LLM_PROVIDER == "openrouter" else _run_agent_ollama
-    async for event in runner(session, tools, history, user_message):
+    async for event in runner(session, tools, history, user_message, model=model, scope=scope):
         yield event
