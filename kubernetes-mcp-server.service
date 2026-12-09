@@ -16,6 +16,7 @@ StandardError=journal
 SyslogIdentifier=kubernetes-mcp-server
 
 # Transport: set to "sse" for remote/HTTP access, "stdio" for local use
+Environment=MCP_AUTH_TOKEN=4c25a6efeee5502451b5e050d62766f2e31e3604413cf2f775d01015b84b9d00
 Environment=MCP_TRANSPORT=sse
 Environment=MCP_HOST=0.0.0.0
 Environment=MCP_PORT=9998

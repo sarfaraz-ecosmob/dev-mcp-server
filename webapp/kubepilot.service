@@ -1,0 +1,26 @@
+[Unit]
+Description=KubePilot Application Service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/sarfaraz/Documents/Training/kubernetes-mcp-server/webapp
+
+ExecStart=/home/sarfaraz/Documents/Training/kubernetes-mcp-server/webapp/venv/bin/python -m app.main
+
+User=sarfaraz
+Group=sarfaraz
+
+Environment="PYTHONUNBUFFERED=1"
+
+Restart=always
+RestartSec=5
+
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
