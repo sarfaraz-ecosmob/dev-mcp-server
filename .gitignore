@@ -10,6 +10,8 @@ ENV/
 # Environment variables / secrets
 .env
 *.env
+# Shared MCP bearer token written by server.py for local clients
+.mcp-auth-token
 
 # Python cache
 __pycache__/

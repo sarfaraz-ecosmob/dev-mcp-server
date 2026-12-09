@@ -76,7 +76,19 @@ From the repository root:
 MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=9998 .venv/bin/python server.py
 ```
 
-Confirm it answers:
+Bearer auth needs no manual copying on the same host: `server.py` generates a
+shared `.mcp-auth-token` file in the repository root (mode `600`, git-ignored)
+when `MCP_AUTH_TOKEN` is unset, and the webapp reads that same file. If the
+server is started with an explicit token, give the web UI the same value in
+`webapp/.env` as `MCP_AUTH_TOKEN=...` (that always wins over the file):
+
+```bash
+MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=9998 \
+  MCP_AUTH_TOKEN="$MCP_AUTH_TOKEN" .venv/bin/python server.py
+```
+
+Confirm it answers (add `-H "Authorization: Bearer $MCP_AUTH_TOKEN"` when a token
+is set, otherwise the server replies `401`):
 
 ```bash
 curl -sN http://127.0.0.1:9998/sse   # prints an `event: endpoint` line
@@ -220,4 +232,11 @@ and its raw result are streamed to the UI and saved with the answer.
 - The MCP server needs working kubeconfig access. If every tool returns
   `Max retries exceeded … :6443`, the cluster is unreachable — the UI shows that
   error inside the step timeline.
-- `.env` holds your API key and is git-ignored; never commit it.
+- `.env` holds your API key and is git-ignored; never commit it. `MCP_AUTH_TOKEN`
+  is optional: leave it out and the webapp uses `.mcp-auth-token` from the
+  repository root, written by `server.py` on first run.
+- If `/api/health` reports `"mcp": {"connected": false, "error": "… 401 Unauthorized"}`
+  and the MCP server journal logs `Rejected unauthenticated GET request to /sse`
+  on every watcher poll, the server has `MCP_AUTH_TOKEN` set but the webapp does
+  not. Add the same value to `webapp/.env` and restart the service — the token is
+  read once at startup.

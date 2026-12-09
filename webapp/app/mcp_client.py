@@ -28,8 +28,10 @@ async def open_session(
 ) -> AsyncIterator[ClientSession]:
     target = url or config.MCP_SSE_URL
     timeout = timeout or config.MCP_TIMEOUT
+    token = config.mcp_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
-        async with sse_client(target) as (read_stream, write_stream):
+        async with sse_client(target, headers=headers) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await asyncio.wait_for(session.initialize(), timeout=timeout)
                 yield session

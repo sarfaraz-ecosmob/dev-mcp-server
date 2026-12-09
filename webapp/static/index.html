@@ -234,7 +234,6 @@
 </aside>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js"></script>
 
 <!-- Archive drawer -->
 <div class="drawer-scrim" id="archive-scrim" hidden></div>
@@ -253,5 +252,8 @@
   </div>
   <div class="drawer-body" id="archive-list"></div>
 </aside>
+
+<!-- Loaded last: app.js wires listeners to every element above. -->
+<script src="/static/app.js"></script>
 </body>
 </html>

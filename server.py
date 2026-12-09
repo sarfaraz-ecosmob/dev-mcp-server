@@ -1,10 +1,13 @@
+import hmac
 import logging
 import os
 import re
+import secrets
 import shlex
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -12,6 +15,7 @@ from kubernetes import client, config
 from kubernetes.client.exceptions import ApiException
 from kubernetes.stream import stream as pod_stream
 from mcp.server.fastmcp import FastMCP
+from starlette.responses import JSONResponse
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -24,6 +28,42 @@ logger = logging.getLogger("devops-mcp")
 _host = os.getenv("MCP_HOST", "0.0.0.0")
 _port = int(os.getenv("MCP_PORT", "9998"))
 mcp = FastMCP("self-healing-devops", host=_host, port=_port)
+
+# Bearer token for SSE mode. `MCP_AUTH_TOKEN` wins; otherwise a shared token
+# file is used so the webapp (and any other local client) picks up the same
+# value with no manual copying. A fresh server generates the file on first run.
+TOKEN_FILE = Path(
+    os.getenv("MCP_TOKEN_FILE", str(Path(__file__).resolve().parent / ".mcp-auth-token"))
+)
+
+
+def _resolve_auth_token() -> str:
+    """Return the SSE bearer token: environment first, then the shared file."""
+    env_token = os.getenv("MCP_AUTH_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    try:
+        if TOKEN_FILE.is_file():
+            token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if token:
+                logger.info("Using shared bearer token from %s", TOKEN_FILE)
+                return token
+        token = secrets.token_hex(32)
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+        TOKEN_FILE.chmod(0o600)
+        logger.warning(
+            "MCP_AUTH_TOKEN is not set - generated a shared token in %s; "
+            "local clients read the same file automatically",
+            TOKEN_FILE,
+        )
+        return token
+    except OSError as exc:
+        logger.warning("Cannot read or create token file %s (%s)", TOKEN_FILE, exc)
+        return ""
+
+
+AUTH_TOKEN = _resolve_auth_token()
 
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
 PROMETHEUS_TIMEOUT = int(os.getenv("PROMETHEUS_TIMEOUT", "10"))
@@ -1417,13 +1457,59 @@ def exec_in_pod(
     }
 
 
+class BearerAuthMiddleware:
+    """Require `Authorization: Bearer <token>` on every HTTP request.
+
+    Wraps the whole SSE app, so both the `/sse` stream and the `/messages`
+    POST endpoint reject unauthenticated clients. Implemented as raw ASGI
+    middleware so SSE responses keep streaming unbuffered.
+    """
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
+        scheme, _, value = header.partition(" ")
+        if scheme.lower() == "bearer" and hmac.compare_digest(value.strip(), self.token):
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client") or ("unknown", 0)
+        logger.warning(
+            "Rejected unauthenticated %s request to %s from %s",
+            scope.get("method", "?"), scope.get("path", "?"), client[0],
+        )
+        response = JSONResponse(
+            {"error": "unauthorized", "detail": "Send 'Authorization: Bearer <token>'."},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Bearer realm="devops-mcp"'},
+        )
+        await response(scope, receive, send)
+
+
 if __name__ == "__main__":
     transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
     if transport == "sse":
+        import uvicorn
+
         host = os.getenv("MCP_HOST", "0.0.0.0")
         port = int(os.getenv("MCP_PORT", "9998"))
+        app = mcp.sse_app()
+        if AUTH_TOKEN:
+            app = BearerAuthMiddleware(app, AUTH_TOKEN)
+            logger.info("SSE bearer-token authentication enabled")
+        else:
+            logger.warning(
+                "No bearer token available - the SSE endpoint accepts unauthenticated clients"
+            )
         logger.info("Starting MCP server in SSE mode on %s:%s", host, port)
-        mcp.run(transport="sse")
+        uvicorn.run(app, host=host, port=port, log_level="info")
     else:
         logger.info("Starting MCP server in stdio mode")
         mcp.run(transport="stdio")

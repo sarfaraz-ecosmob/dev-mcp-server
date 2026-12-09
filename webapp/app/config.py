@@ -36,6 +36,25 @@ PORT = int(os.getenv("WEBAPP_PORT", "7381"))
 
 # MCP server (SSE transport) exposed by ../server.py
 MCP_SSE_URL = os.getenv("MCP_SSE_URL", "http://127.0.0.1:9998/sse")
+# Bearer token for the MCP server. `MCP_AUTH_TOKEN` (env or .env) wins; otherwise
+# the token file written by server.py in the repository root is used, so a fresh
+# checkout connects without copying the secret into two places.
+MCP_TOKEN_FILE = Path(
+    os.getenv("MCP_TOKEN_FILE", str(BASE_DIR.parent / ".mcp-auth-token"))
+)
+
+
+def mcp_token() -> str:
+    """Return the bearer token to send: environment/.env first, then the token file."""
+    env_token = os.getenv("MCP_AUTH_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    try:
+        if MCP_TOKEN_FILE.is_file():
+            return MCP_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return ""
 MCP_TIMEOUT = float(os.getenv("MCP_TIMEOUT", "20"))
 MCP_TOOL_TIMEOUT = float(os.getenv("MCP_TOOL_TIMEOUT", "90"))
 
